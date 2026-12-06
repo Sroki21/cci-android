@@ -4,6 +4,7 @@ import android.database.sqlite.SQLiteConstraintException
 import android.util.Log
 import io.sentry.Sentry
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import pl.sroki.cci.android.data.datasource.local.dao.BinderPageDao
 import pl.sroki.cci.android.data.datasource.local.dao.CapPositionDao
@@ -43,6 +44,12 @@ class CapPositionRepository @Inject constructor(
     suspend fun getBinderInfoByCapId(capId: Long): CapBinderInfo? = dao.getBinderInfoByCapId(capId)
 
     suspend fun getAllCapIds(): List<Long> = dao.getAllCapIds()
+
+    /** Liczba zakupionych poza klaserami — to samo, co pokazuje zakładka Zakupione. */
+    fun purchasedOutsideBindersCountFlow(): Flow<Int> =
+        combine(purchasedCapsLocalStore.idsFlow, getAllCapIdsFlow()) { purchased, assigned ->
+            (purchased - assigned).size
+        }
 
     fun getAllCapIdsFlow(): Flow<Set<Long>> = dao.getAllCapIdsFlow().map { it.toSet() }
 
@@ -109,6 +116,54 @@ class CapPositionRepository @Inject constructor(
             }
         }
         purchasedCapsLocalStore.remove(capId)
+    }
+
+    /**
+     * Podmienia kapsel w tym samym miejscu klasera (klaser, strona, pozycja): [oldCapId] schodzi
+     * z pozycji, a [newCapId] zajmuje ją w jednej transakcji, więc awaria w połowie nie zostawi
+     * pustego slotu. Używane, gdy pod numerem [oldCapId] katalog ma teraz inny kapsel, a właściwy
+     * użytkownik znalazł pod innym numerem.
+     *
+     * Stary kapsel zostaje w kolekcji konta i wraca na listę „Zakupione, ale nieprzypięte" — tak
+     * jak przy zwykłym odpięciu; usunięcie go z kolekcji to osobna decyzja użytkownika. Nowy
+     * schodzi z tej listy, bo trafia do klasera (jak w [assign]).
+     */
+    suspend fun replaceCap(oldCapId: Long, newCapId: Long, snapshot: CapSnapshot? = null) {
+        val old = dao.getByCapId(oldCapId)
+            ?: throw IllegalStateException("Kapsel $oldCapId nie jest przypięty do klasera")
+        if (dao.getByCapId(newCapId) != null) {
+            throw IllegalStateException("Kapsel $newCapId jest już przypięty do klasera")
+        }
+        val uid = authManager.uid.value
+        val pageFirestoreId = if (uid != null) binderPageDao.getById(old.binderPageId)?.firestoreId else null
+        val newFirestoreId = if (uid != null && pageFirestoreId != null) {
+            capPositionFirestoreService.newDocumentId(uid)
+        } else null
+
+        dao.reassignFull(
+            oldCapId,
+            CapPosition(
+                binderPageId = old.binderPageId, position = old.position,
+                capId = newCapId, firestoreId = newFirestoreId
+            )
+        )
+        // Chmura dopiero po udanej transakcji lokalnej — jak w assign/reassign.
+        if (uid != null) {
+            old.firestoreId?.let { capPositionFirestoreService.scheduleDelete(uid, it) }
+            if (pageFirestoreId != null && newFirestoreId != null) {
+                capPositionFirestoreService.scheduleCreate(
+                    uid, newFirestoreId, pageFirestoreId, old.position, newCapId, snapshot,
+                    producerSelectionOf(newCapId)
+                )
+            } else {
+                val opis = "podmiana kapsla $oldCapId→$newCapId poza synchronizacją " +
+                    "(pageFirestoreId=$pageFirestoreId, newFirestoreId=$newFirestoreId)"
+                Log.w("CCI_SYNC", opis)
+                Sentry.captureMessage(opis)
+            }
+        }
+        purchasedCapsLocalStore.add(oldCapId)
+        purchasedCapsLocalStore.remove(newCapId)
     }
 
     /** Odśwież snapshot pozycji w Firestore (po „zaakceptuj nowy" w rozjeździe). */

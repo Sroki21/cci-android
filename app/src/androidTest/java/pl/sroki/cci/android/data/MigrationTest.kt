@@ -145,7 +145,48 @@ class MigrationTest {
     }
 
     @Test
-    fun migrateFullChain3to10_dataAndSchemaIntact() {
+    fun migrate10to11_addsFreshColumns_existingFlaggedRowKeepsDataWithoutFresh() {
+        helper.createDatabase(TEST_DB, 10).use { db ->
+            db.execSQL(
+                "INSERT INTO cap_cache (cap_id, country, image_url, name, catalog_status, producer, image_unavailable) " +
+                    "VALUES (71230, 'Polska', 'https://x/old.jpg', 'Żywiec', 'updated', '', 0)"
+            )
+        }
+
+        helper.runMigrationsAndValidate(TEST_DB, 11, true, CciDatabase.MIGRATION_10_11).use { db ->
+            db.query("SELECT country, image_url, catalog_status, fresh_name, fresh_image_url FROM cap_cache WHERE cap_id = 71230").use { cursor ->
+                assert(cursor.moveToFirst())
+                assertEquals("Polska", cursor.getString(cursor.getColumnIndexOrThrow("country")))
+                assertEquals("updated", cursor.getString(cursor.getColumnIndexOrThrow("catalog_status")))
+                // Rozjazd sprzed migracji nie ma świeżych wartości, dopóki nie zostanie sprawdzony ponownie.
+                assert(cursor.isNull(cursor.getColumnIndexOrThrow("fresh_name")))
+                assert(cursor.isNull(cursor.getColumnIndexOrThrow("fresh_image_url")))
+            }
+        }
+    }
+
+    @Test
+    fun migrate11to12_addsExtrasColumns_existingRowsAreNotBaselined() {
+        helper.createDatabase(TEST_DB, 11).use { db ->
+            db.execSQL(
+                "INSERT INTO cap_cache (cap_id, country, image_url, name, catalog_status, producer, image_unavailable) " +
+                    "VALUES (71230, 'Polska', 'https://x/a.jpg', 'Żywiec', 'ok', '', 0)"
+            )
+        }
+
+        helper.runMigrationsAndValidate(TEST_DB, 12, true, CciDatabase.MIGRATION_11_12).use { db ->
+            db.query("SELECT country, year, producers, info, extras_baselined FROM cap_cache WHERE cap_id = 71230").use { c ->
+                assert(c.moveToFirst())
+                assertEquals("Polska", c.getString(c.getColumnIndexOrThrow("country")))
+                assert(c.isNull(c.getColumnIndexOrThrow("year")))
+                // Bez wartości „przed" pierwsza weryfikacja tylko je zapisze, bez flagowania.
+                assertEquals(0, c.getInt(c.getColumnIndexOrThrow("extras_baselined")))
+            }
+        }
+    }
+
+    @Test
+    fun migrateFullChain3to12_dataAndSchemaIntact() {
         helper.createDatabase(TEST_DB, 3).use { db ->
             db.execSQL("INSERT INTO binder (id, name, firestore_id) VALUES (1, 'B', null)")
             db.execSQL("INSERT INTO binder_page (id, binder_id, page_number, firestore_id) VALUES (1, 1, 1, null)")
@@ -155,10 +196,10 @@ class MigrationTest {
         // Łańcuch musi sięgać aktualnej wersji bazy — inaczej ostatnia migracja jest
         // sprawdzana wyłącznie w izolacji, nigdy po przejściu przez wszystkie poprzednie.
         helper.runMigrationsAndValidate(
-            TEST_DB, 10, true,
+            TEST_DB, 12, true,
             CciDatabase.MIGRATION_3_4, CciDatabase.MIGRATION_4_5, CciDatabase.MIGRATION_5_6,
             CciDatabase.MIGRATION_6_7, CciDatabase.MIGRATION_7_8, CciDatabase.MIGRATION_8_9,
-            CciDatabase.MIGRATION_9_10
+            CciDatabase.MIGRATION_9_10, CciDatabase.MIGRATION_10_11, CciDatabase.MIGRATION_11_12
         ).use { db ->
             db.query("SELECT country, image_url, name, catalog_status FROM cap_cache WHERE cap_id = 42").use { cursor ->
                 assert(cursor.moveToFirst())

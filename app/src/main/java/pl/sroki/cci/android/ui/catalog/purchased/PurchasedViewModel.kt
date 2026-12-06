@@ -5,26 +5,29 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
+import pl.sroki.cci.android.data.CapCacheRepository
 import pl.sroki.cci.android.data.CapPositionRepository
 import pl.sroki.cci.android.data.CapsRepository
+import pl.sroki.cci.android.data.CatalogRateLimiter
 import pl.sroki.cci.android.data.PurchasedCapsLocalStore
 import pl.sroki.cci.android.model.Cap
+import pl.sroki.cci.android.model.binder.CachedCap
 import pl.sroki.cci.android.model.toCap
 import javax.inject.Inject
 
 sealed interface PurchasedUiState {
     data object Loading : PurchasedUiState
-    data class Success(val caps: List<Cap>) : PurchasedUiState
+    /** [unavailable] — zakupione, których nie dało się pobrać ani odtworzyć z lokalnego cache. */
+    data class Success(
+        val caps: List<Cap>,
+        val total: Int = caps.size,
+        val unavailable: Int = 0
+    ) : PurchasedUiState
     data class Error(val message: String) : PurchasedUiState
 }
 
@@ -32,6 +35,8 @@ sealed interface PurchasedUiState {
 class PurchasedViewModel @Inject constructor(
     private val capsRepository: CapsRepository,
     private val capPositionRepository: CapPositionRepository,
+    private val capCacheRepository: CapCacheRepository,
+    private val rateLimiter: CatalogRateLimiter,
     private val purchasedCapsLocalStore: PurchasedCapsLocalStore
 ) : ViewModel() {
 
@@ -50,19 +55,34 @@ class PurchasedViewModel @Inject constructor(
     fun load() {
         loadJob?.cancel()
         loadJob = viewModelScope.launch {
-            _uiState.value = PurchasedUiState.Loading
             try {
                 val assignedIds = capPositionRepository.getAllCapIds().toSet()
                 val purchasedIds = purchasedCapsLocalStore.getIds() - assignedIds
-                val caps = fetchCapsInParallel(purchasedIds)
-                // „Nic nie mam" i „nic się nie pobrało" dawały wcześniej ten sam pusty ekran:
-                // porażki poszczególnych żądań kończą się nullem, a filterNotNull() je zjada.
-                // Przy wygasłym cf_clearance potrafiły paść wszystkie naraz i wyglądało to jak
-                // pusta zakładka — bez komunikatu i bez czegokolwiek do kliknięcia.
-                _uiState.value = when {
-                    purchasedIds.isEmpty() -> PurchasedUiState.Success(emptyList())
-                    caps.isEmpty() -> PurchasedUiState.Error("Nie udało się pobrać zakupionych kapsli")
-                    else -> PurchasedUiState.Success(caps)
+                if (purchasedIds.isEmpty()) {
+                    _uiState.value = PurchasedUiState.Success(emptyList())
+                    return@launch
+                }
+                // Cache-first: lista pokazuje się od razu z lokalnej bazy, sieć dociąga tylko
+                // to, czego w cache brakuje (zdjęcia), i zapisuje to z powrotem. Wcześniej każde
+                // wejście w zakładkę odpytywało API o wszystkie kapsle — a przy wygasłym
+                // cf_clearance potrafiło paść prawie wszystko.
+                var cached = capCacheRepository.getByIds(purchasedIds.toList()).associateBy { it.capId }
+                val fetched = LinkedHashMap<Long, Cap>()
+                publish(purchasedIds, cached, fetched, showLoading = cached.isEmpty())
+
+                val toFetch = purchasedIds.filterTo(HashSet()) { id ->
+                    val c = cached[id]
+                    c == null || (c.imageUrl.isBlank() && !c.imageUnavailable)
+                }
+                repeat(1 + RETRY_ROUNDS) {
+                    val missing = toFetch - fetched.keys
+                    if (missing.isEmpty()) return@repeat
+                    fetchSequentially(missing) { cap ->
+                        fetched[cap.id] = cap
+                        persist(cap)
+                        cached = capCacheRepository.getByIds(purchasedIds.toList()).associateBy { it.capId }
+                        publish(purchasedIds, cached, fetched, showLoading = false)
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -72,29 +92,63 @@ class PurchasedViewModel @Inject constructor(
         }
     }
 
+    private suspend fun persist(cap: Cap) {
+        runCatching {
+            if (cap.imageUrl.isBlank()) capCacheRepository.markImageUnavailable(cap.id)
+            else capCacheRepository.upsertFull(cap.id, cap.country, cap.imageUrl)
+        }
+    }
+
+    private fun publish(
+        ids: Set<Long>,
+        cached: Map<Long, CachedCap>,
+        fetched: Map<Long, Cap>,
+        showLoading: Boolean
+    ) {
+        // Pobrane z sieci mają pierwszeństwo; reszta idzie z cache.
+        val caps = ids.mapNotNull { id -> fetched[id] ?: cached[id]?.toFallbackCap() }
+        _uiState.value = when {
+            caps.isEmpty() && showLoading -> PurchasedUiState.Loading
+            caps.isEmpty() -> PurchasedUiState.Error("Nie udało się pobrać zakupionych kapsli")
+            else -> PurchasedUiState.Success(
+                caps = caps,
+                total = ids.size,
+                unavailable = ids.size - caps.size
+            )
+        }
+    }
+
+    private fun CachedCap.toFallbackCap() = Cap(
+        id = capId,
+        description = name,
+        country = country.ifBlank { "Nieznany kraj" },
+        product = name,
+        liner = "",
+        purpose = "",
+        imageUrl = imageUrl,
+        isInCollection = true
+    )
+
     /**
-     * Wcześniej każdy kapsel był pobierany osobnym, sekwencyjnym żądaniem — przy kilkuset
-     * zakupionych dawało to tyleż round-tripów jeden po drugim. Semafor i timeout jak
-     * w StatisticsViewModel: równolegle, ale bez zalewania backendu crowncaps.
+     * Serwer crowncaps ucina 429 po 60 zapytaniach na minutę, a limit jest wspólny z weryfikacją
+     * kolekcji i szczegółami kapsla — dlatego pobieramy po kolei, przez [CatalogRateLimiter].
+     * Równoległa wersja (15 naraz) zjadała limit i większość żądań kończyła się 429.
+     * Każdy pobrany kapsel trafia od razu do [onFetched], więc lista uzupełnia się na bieżąco.
      */
-    private suspend fun fetchCapsInParallel(ids: Set<Long>): List<Cap> {
-        if (ids.isEmpty()) return emptyList()
-        val semaphore = Semaphore(PARALLELISM)
-        return coroutineScope {
-            ids.map { id ->
-                async {
-                    withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
-                        semaphore.withPermit {
-                            runCatching { capsRepository.getById(id).toCap() }.getOrNull()
-                        }
-                    }
-                }
-            }.awaitAll().filterNotNull()
+    private suspend fun fetchSequentially(ids: Set<Long>, onFetched: suspend (Cap) -> Unit) {
+        for (id in ids) {
+            rateLimiter.acquire()
+            val cap = withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
+                runCatching { capsRepository.getById(id).toCap() }
+                    .onFailure { if (it is CancellationException) throw it }
+                    .getOrNull()
+            }
+            if (cap != null) onFetched(cap)
         }
     }
 
     private companion object {
-        const val PARALLELISM = 15
+        const val RETRY_ROUNDS = 1
 
         /**
          * Budżet na jedno żądanie. Musi zmieścić bramkę Cloudflare: `ChallengeInterceptor`

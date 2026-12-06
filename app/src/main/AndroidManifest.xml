@@ -4,6 +4,12 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Weryfikacja całej kolekcji w tle (VerificationService): usługa pierwszoplanowa z
+         powiadomieniem o postępie i blokadą procesora na czas przebiegu. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- Kamera to opcja (szukanie po zdjęciu) — bez tego Play Store zakładał wymaganą kamerę
          i wykluczał urządzenia bez niej (np. część Chrome OS). -->
     <uses-feature android:name="android.hardware.camera" android:required="false" />
@@ -31,6 +37,10 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <service
+            android:name=".service.VerificationService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

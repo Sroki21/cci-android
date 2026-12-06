@@ -83,9 +83,116 @@ abstract class CapCacheDao {
         updatedAt: String?
     )
 
-    // Zapis wyniku weryfikacji.
-    @Query("UPDATE cap_cache SET catalog_status = :status, last_verified_at = :verifiedAt WHERE cap_id = :capId")
+    // Zapis wyniku weryfikacji bez rozjazdu albo decyzji użytkownika (zachowaj/odepnij/OK/
+    // MISSING) — świeże wartości przestają być potrzebne, więc je czyścimy. Inaczej po decyzji
+    // zostałyby w wierszu i następny rozjazd mógłby pokazać stare „jest".
+    @Query("""
+        UPDATE cap_cache SET catalog_status = :status, last_verified_at = :verifiedAt,
+            fresh_name = NULL, fresh_country = NULL, fresh_image_url = NULL,
+            fresh_created_at = NULL, fresh_created_by_id = NULL, fresh_updated_at = NULL,
+            fresh_producer = NULL, fresh_year = NULL, fresh_producers = NULL, fresh_info = NULL
+        WHERE cap_id = :capId
+    """)
     abstract suspend fun markVerified(capId: Long, status: String, verifiedAt: Long)
+
+    // Zapis wartości rok/producenci/info jako „przed" (baseline) albo po akceptacji zmiany.
+    @Query("""
+        UPDATE cap_cache SET year = :year, producers = :producers, info = :info,
+            extras_baselined = 1
+        WHERE cap_id = :capId
+    """)
+    abstract suspend fun setExtras(capId: Long, year: Int?, producers: String, info: String)
+
+    // Przepisanie samej daty edycji, gdy zmieniła się tylko ona (nic widocznego się nie zmieniło).
+    @Query("UPDATE cap_cache SET updated_at = :updatedAt WHERE cap_id = :capId")
+    abstract suspend fun updateUpdatedAt(capId: Long, updatedAt: String?)
+
+    // Przepisanie samego adresu zdjęcia (zmiana hosta CDN przy tej samej ścieżce pliku) —
+    // reszta snapshotu i status zostają, więc nie nadpisuje wyboru producenta ani kraju.
+    @Query("UPDATE cap_cache SET image_url = :imageUrl, image_unavailable = 0 WHERE cap_id = :capId")
+    abstract suspend fun updateImageUrl(capId: Long, imageUrl: String)
+
+    // Wstawione kapsle ze statusem UPDATED lub SWAPPED i zapamiętanymi świeżymi wartościami —
+    // kandydaci do automatycznego rozwiązania, gdy po porównaniu nie zostaje żadna realna różnica
+    // (SWAPPED: fałszywy alarm z brakiem autora, patrz CollectionVerifier).
+    @Query("""
+        SELECT cc.* FROM cap_cache cc
+        WHERE cc.catalog_status IN ('updated', 'swapped') AND cc.fresh_name IS NOT NULL
+          AND cc.cap_id IN (SELECT DISTINCT cap_id FROM cap_position)
+    """)
+    abstract suspend fun getFlaggedUpdatedWithFresh(): List<CapCache>
+
+    // Zapis rozjazdu (UPDATED/SWAPPED/producent): status + świeże wartości katalogu. Snapshot
+    // (name, country, image_url, ...) zostaje nietknięty — o jego wymianie decyduje użytkownik.
+    @Query("""
+        UPDATE cap_cache SET catalog_status = :status, last_verified_at = :verifiedAt,
+            fresh_name = :name, fresh_country = :country, fresh_image_url = :imageUrl,
+            fresh_created_at = :createdAt, fresh_created_by_id = :createdById,
+            fresh_updated_at = :updatedAt, fresh_producer = :producer,
+            fresh_year = :year, fresh_producers = :producers, fresh_info = :info
+        WHERE cap_id = :capId
+    """)
+    abstract suspend fun markDiverged(
+        capId: Long,
+        status: String,
+        verifiedAt: Long,
+        name: String,
+        country: String,
+        imageUrl: String,
+        createdAt: String?,
+        createdById: Int?,
+        updatedAt: String?,
+        producer: String?,
+        year: Int?,
+        producers: String,
+        info: String
+    )
+
+    // Uzupełnia świeże wartości rozjazdu sprzed migracji (np. po otwarciu kapsla), nie ruszając
+    // statusu ani daty weryfikacji.
+    @Query("""
+        UPDATE cap_cache SET
+            fresh_name = :name, fresh_country = :country, fresh_image_url = :imageUrl,
+            fresh_created_at = :createdAt, fresh_created_by_id = :createdById,
+            fresh_updated_at = :updatedAt, fresh_producer = :producer,
+            fresh_year = :year, fresh_producers = :producers, fresh_info = :info
+        WHERE cap_id = :capId
+    """)
+    abstract suspend fun storeFresh(
+        capId: Long,
+        name: String,
+        country: String,
+        imageUrl: String,
+        createdAt: String?,
+        createdById: Int?,
+        updatedAt: String?,
+        producer: String?,
+        year: Int?,
+        producers: String,
+        info: String
+    )
+
+    // „Zaakceptuj nowy" z zapamiętanych świeżych wartości — dokładnie to, co użytkownik widział,
+    // bez zapytania do sieci (które pod limitem 60/min kończyło się 429). Zwraca liczbę zmienionych
+    // wierszy: 0 = brak zapamiętanych wartości, wołający pobiera je wtedy z katalogu.
+    // country/producer bezwarunkowo: gdy producent był wybrany ręcznie, fresh_country to kraj
+    // tego producenta, a upsertSnapshot zostawia wtedy stary country i rozjazd wracał w kółko.
+    @Query("""
+        UPDATE cap_cache SET
+            name = fresh_name, country = fresh_country, image_url = fresh_image_url,
+            created_at = fresh_created_at, created_by_id = fresh_created_by_id,
+            updated_at = fresh_updated_at, producer = COALESCE(fresh_producer, producer),
+            year = CASE WHEN fresh_producers IS NOT NULL THEN fresh_year ELSE year END,
+            producers = CASE WHEN fresh_producers IS NOT NULL THEN fresh_producers ELSE producers END,
+            info = CASE WHEN fresh_producers IS NOT NULL THEN fresh_info ELSE info END,
+            extras_baselined = CASE WHEN fresh_producers IS NOT NULL THEN 1 ELSE extras_baselined END,
+            catalog_status = 'ok', last_verified_at = :verifiedAt,
+            fresh_name = NULL, fresh_country = NULL, fresh_image_url = NULL,
+            fresh_created_at = NULL, fresh_created_by_id = NULL, fresh_updated_at = NULL,
+            fresh_producer = NULL, fresh_year = NULL, fresh_producers = NULL, fresh_info = NULL
+        WHERE cap_id = :capId AND fresh_name IS NOT NULL
+    """)
+    abstract suspend fun acceptFresh(capId: Long, verifiedAt: Long): Int
 
     // Ręczny wybór producenta/kraju dla kapsla "-Multiple countries" — nadpisuje country/producer,
     // nie rusza pozostałych pól snapshotu (name/image_url/fingerprint).
@@ -118,6 +225,43 @@ abstract class CapCacheDao {
         LIMIT :limit
     """)
     abstract suspend fun getCapIdsToVerify(limit: Int): List<Long>
+
+    // Kolejka przebiegu „Zweryfikuj całość": wszystkie wstawione kapsle, które w tym przebiegu
+    // (od :sessionStart) nie zostały jeszcze sprawdzone. Kolejność: rozjazdy bez zapamiętanych
+    // wartości (żeby „było → jest" uzupełniło się najpierw), potem nigdy niesprawdzone, potem
+    // reszta od najdawniej sprawdzonych. Kapsel, któremu zapytanie się nie udało, nie dostaje
+    // daty weryfikacji, więc wraca do kolejki przy wznowieniu.
+    //
+    // Kapsel czeka też wtedy, gdy nie ma jeszcze zapisanych pól rok/producenci/info
+    // (extras_baselined = 0) — bez tego wznowienie po aktualizacji pominęłoby kapsle sprawdzone
+    // wcześniej w przebiegu. Statusy missing/swapped/producer_removed są wyłączone: tych pól nie
+    // da się dla nich zapisać, więc wznowienie nigdy by się nie kończyło.
+    @Query("""
+        SELECT cp.cap_id FROM (SELECT DISTINCT cap_id FROM cap_position) cp
+        LEFT JOIN cap_cache cc ON cc.cap_id = cp.cap_id
+        WHERE cc.last_verified_at IS NULL OR cc.last_verified_at < :sessionStart
+           OR (cc.extras_baselined = 0 AND cc.catalog_status NOT IN ('missing', 'swapped', 'producer_removed'))
+        ORDER BY
+            CASE
+                WHEN cc.catalog_status NOT IN ('ok', 'unknown') AND cc.fresh_name IS NULL THEN 0
+                WHEN cc.last_verified_at IS NULL THEN 1
+                ELSE 2
+            END,
+            cc.last_verified_at ASC
+    """)
+    abstract suspend fun getCapIdsForSession(sessionStart: Long): List<Long>
+
+    // Ile kapsli ma wstawionych w klaserach i ile z nich czeka jeszcze w przebiegu (:sessionStart).
+    @Query("SELECT COUNT(DISTINCT cap_id) FROM cap_position")
+    abstract suspend fun countPositionedCaps(): Int
+
+    @Query("""
+        SELECT COUNT(*) FROM (SELECT DISTINCT cap_id FROM cap_position) cp
+        LEFT JOIN cap_cache cc ON cc.cap_id = cp.cap_id
+        WHERE cc.last_verified_at IS NULL OR cc.last_verified_at < :sessionStart
+           OR (cc.extras_baselined = 0 AND cc.catalog_status NOT IN ('missing', 'swapped', 'producer_removed'))
+    """)
+    abstract suspend fun countPendingForSession(sessionStart: Long): Int
 
     // Liczba wstawionych kapsli z rozjazdem (odznaka) — reaktywnie.
     // Zbiór oflagowanych definiowany NEGATYWNIE: wszystko poza ok/unknown. Lista pozytywna

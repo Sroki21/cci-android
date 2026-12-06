@@ -1,32 +1,48 @@
 package pl.sroki.cci.android.data
 
+import android.util.Log
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import pl.sroki.cci.android.data.datasource.remote.firestore.CapPositionFirestoreService
+import pl.sroki.cci.android.data.datasource.remote.auth.isCloudflareChallenge
+import pl.sroki.cci.android.data.model.CapExtras
 import pl.sroki.cci.android.data.model.CapSnapshot
+import pl.sroki.cci.android.model.binder.CachedCap
 import pl.sroki.cci.android.model.binder.CatalogStatus
+import pl.sroki.cci.android.model.binder.LABEL_EDIT_DATE
+import pl.sroki.cci.android.model.binder.sameImage
+import pl.sroki.cci.android.model.toExtras
 import pl.sroki.cci.android.model.toSnapshot
 import retrofit2.HttpException
 import java.io.IOException
-import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * Wynik skanu kolekcji. [reachedCatalog] to liczba kapsli, dla których katalog naprawdę
- * odpowiedział — licząc 404, bo to również dowód, że serwer był osiągalny. Zero przy skanie ze
- * wszystkimi kapslami znaczy, że katalog był nieosiągalny (offline/403), a nie że kolekcja
- * jest czysta.
+ * Wynik przebiegu „Zweryfikuj całość".
+ *
+ * @param done kapsle sprawdzone w tym przebiegu (także w poprzednich podejściach)
+ * @param failed kapsle, których nie udało się sprawdzić mimo ponowień; zostają w kolejce
+ * @param cancelled przerwane przez użytkownika
+ * @param aborted przerwane, bo katalog przestał odpowiadać — dalsze próby tylko by go męczyły
+ * @param challengeBlocked wstrzymane, bo Cloudflare zażądał testu, którego w tle nie ma kto przejść
+ *   (potrzebna aplikacja na ekranie); postęp zostaje, przebieg wznawia się po przejściu testu
  */
-data class ScanOutcome(val total: Int, val reachedCatalog: Int) {
-    // Przy pustej kolekcji nie ma czego skanować — traktujemy to jako skan „udany".
-    val healthy: Boolean get() = total == 0 || reachedCatalog > 0
+data class SessionOutcome(
+    val total: Int,
+    val done: Int,
+    val failed: Int,
+    val cancelled: Boolean = false,
+    val aborted: Boolean = false,
+    val challengeBlocked: Boolean = false,
+) {
+    /** Przebieg sprawdził całą kolekcję bez jednego pominięcia. */
+    val complete: Boolean
+        get() = !cancelled && !aborted && !challengeBlocked && failed == 0 && done >= total
 }
+
+/** Dlaczego [CollectionVerifier.verify] nie rozstrzygnął kapsla (zapytanie nie dało odpowiedzi). */
+enum class SkipReason { RATE_LIMITED, FAILED, CHALLENGE }
 
 /**
  * Rdzeń weryfikacji kolekcji: porównuje zapisany snapshot z aktualnym stanem katalogu crowncaps
@@ -43,49 +59,86 @@ class CollectionVerifier @Inject constructor(
     private val capPositionRepository: CapPositionRepository,
     private val capPositionFirestoreService: CapPositionFirestoreService,
     private val authManager: FirebaseAuthManager,
+    private val rateLimiter: CatalogRateLimiter,
+    private val scanState: VerificationScanState,
 ) {
-    private val semaphore = Semaphore(4)
-
     /**
      * @param onCatalogReached wołane, gdy katalog odpowiedział — zarówno przy udanym pobraniu, jak
-     *   i przy 404 (kapsla nie ma, ale serwer był osiągalny). Pozwala [runBatch] odróżnić skan,
-     *   który realnie dotknął serwera, od takiego, w którym wszystkie pobrania padły (offline/403)
-     *   — bez zmiany zwracanego statusu, na którym opierają się testy i pojedyncze wywołania.
+     *   i przy 404 (kapsla nie ma, ale serwer był osiągalny).
+     * @param onSkipped wołane, gdy zapytanie nie dało odpowiedzi i kapsel zostaje bez weryfikacji
+     *   (429, inny błąd HTTP, brak sieci). Zwracany status to wtedy po prostu stary, więc tylko
+     *   to wywołanie odróżnia „sprawdzony i zgodny" od „nie sprawdzony" — wcześniej tej różnicy
+     *   nie było i skan po cichu pomijał większość kolekcji.
      */
-    suspend fun verify(capId: Long, onCatalogReached: () -> Unit = {}): CatalogStatus {
+    suspend fun verify(
+        capId: Long,
+        onCatalogReached: () -> Unit = {},
+        onSkipped: (SkipReason) -> Unit = {},
+    ): CatalogStatus {
         val stored = capCacheRepository.getOne(capId)
         val cap = try {
             capsRepository.getById(capId)
         } catch (e: HttpException) {
             if (e.code() == 404) {
                 // 404 to też odpowiedź katalogu: serwer był osiągalny, kapsel z niego zniknął.
-                // Bez tego skan złożony z samych 404 wyglądałby jak skan offline.
                 onCatalogReached()
                 capCacheRepository.markVerified(capId, CatalogStatus.MISSING, now())
                 return CatalogStatus.MISSING
             }
-            return stored?.catalogStatus ?: CatalogStatus.UNKNOWN // inny błąd HTTP — nie zmieniaj
+            if (e.response()?.raw()?.isCloudflareChallenge() == true) {
+                // Bramka Cloudflare („Just a moment…"): ChallengeInterceptor już czekał na
+                // przejście testu i się poddał. Ponawianie kapsla niczego nie zmieni — test wymaga
+                // aplikacji na ekranie — więc przebieg ma się wstrzymać, a nie kręcić w kółko.
+                Log.w(TAG, "kapsel $capId: bramka Cloudflare — wymagany test w aplikacji")
+                onSkipped(SkipReason.CHALLENGE)
+            } else if (e.code() == 429) {
+                // Limit 60/min. Wspólny limiter wstrzymuje też wszystkich pozostałych.
+                val retryAfter = e.response()?.headers()?.get("Retry-After")?.toLongOrNull()
+                    ?: CatalogRateLimiter.DEFAULT_PAUSE_SECONDS
+                rateLimiter.pauseFor(retryAfter)
+                Log.w(TAG, "kapsel $capId: HTTP 429 — pauza ${retryAfter}s")
+                onSkipped(SkipReason.RATE_LIMITED)
+            } else {
+                Log.w(TAG, "kapsel $capId: HTTP ${e.code()} — pominięty")
+                onSkipped(SkipReason.FAILED)
+            }
+            return stored?.catalogStatus ?: CatalogStatus.UNKNOWN // nie zmieniaj
         } catch (e: IOException) {
+            Log.w(TAG, "kapsel $capId: ${e.javaClass.simpleName}: ${e.message} — pominięty")
+            onSkipped(SkipReason.FAILED)
             return stored?.catalogStatus ?: CatalogStatus.UNKNOWN // sieć — spróbuj później
         }
         onCatalogReached()
 
         val fresh = cap.toSnapshot()
+        val extras = cap.toExtras()
 
         // Baseline: brak poprzedniego fingerprintu (np. backfill istniejących 4126) — zapis bez alarmu.
         if (stored?.createdAt == null) {
             writeSnapshot(capId, fresh)
+            capCacheRepository.setExtras(capId, extras)
             capCacheRepository.markVerified(capId, CatalogStatus.OK, now())
             pushSnapshot(capId, fresh)
             return CatalogStatus.OK
         }
 
         // Podmiana tożsamości — pod tym ID jest inny kapsel. Snapshotu NIE ruszamy.
-        if (stored.createdAt != fresh.createdAt || stored.createdById != fresh.createdById) {
-            capCacheRepository.markVerified(capId, CatalogStatus.SWAPPED, now())
+        // Decyduje data dodania (co do sekundy). Autor liczy się tylko wtedy, gdy znamy go po obu
+        // stronach i się różni: katalog potrafi przestać zwracać autora (createdBy = null) przy tym
+        // samym kapslu, a brak autora brany za dowód podmiany robił fałszywy alarm
+        // „pod tym ID jest inny kapsel" dla kapsli o identycznej nazwie, kraju, dacie i zdjęciu.
+        val creatorChanged = stored.createdById != null && fresh.createdById != null &&
+            stored.createdById != fresh.createdById
+        if (stored.createdAt != fresh.createdAt || creatorChanged) {
+            capCacheRepository.markDiverged(capId, CatalogStatus.SWAPPED, now(), fresh, null, extras)
             return CatalogStatus.SWAPPED
         }
 
+        // O rozjeździe decydują pola, które użytkownik widzi i może ocenić: tekst, kraj, zdjęcie,
+        // producent oraz rok/producenci/info. Sama data edycji NIE jest rozjazdem — oznacza edycję
+        // czegoś, czego nie śledzimy, a po zaakceptowaniu zmieniałaby się tylko ona; takie kapsle
+        // przepisują ją po cichu w [settleUnchanged].
+        //
         // Ręcznie wybrany producent (kapsel "-Multiple countries"): surowy cap.country to stały
         // placeholder, więc porównujemy z aktualnym wpisem wybranego producenta, nie z fresh.country.
         val producerId = stored.selectedProducerId
@@ -95,70 +148,204 @@ class CollectionVerifier @Inject constructor(
                 capCacheRepository.markVerified(capId, CatalogStatus.PRODUCER_REMOVED, now())
                 return CatalogStatus.PRODUCER_REMOVED
             }
-            if (stored.updatedAt != fresh.updatedAt || stored.imageUrl != fresh.imageUrl ||
+            if (!sameImage(stored.imageUrl, fresh.imageUrl) ||
                 stored.name != fresh.name || stored.country != matchedProducer.country.name ||
-                stored.producer != matchedProducer.name
+                stored.producer != matchedProducer.name || extrasChanged(stored, extras)
             ) {
-                capCacheRepository.markVerified(capId, CatalogStatus.UPDATED, now())
+                // Kraj świeżego snapshotu to placeholder "-Multiple countries" — do pokazania
+                // i do akceptacji idzie kraj wybranego producenta, tak jak w porównaniu wyżej.
+                capCacheRepository.markDiverged(
+                    capId, CatalogStatus.UPDATED, now(),
+                    fresh.copy(country = matchedProducer.country.name), matchedProducer.name, extras
+                )
                 return CatalogStatus.UPDATED
             }
+            settleUnchanged(capId, stored, fresh, extras)
             capCacheRepository.markVerified(capId, CatalogStatus.OK, now())
             return CatalogStatus.OK
         }
 
         // Zwykła edycja w katalogu. Snapshotu NIE ruszamy — decyzja należy do użytkownika.
-        if (stored.updatedAt != fresh.updatedAt || stored.imageUrl != fresh.imageUrl ||
-            stored.country != fresh.country || stored.name != fresh.name
+        if (!sameImage(stored.imageUrl, fresh.imageUrl) ||
+            stored.country != fresh.country || stored.name != fresh.name ||
+            extrasChanged(stored, extras)
         ) {
-            capCacheRepository.markVerified(capId, CatalogStatus.UPDATED, now())
+            capCacheRepository.markDiverged(capId, CatalogStatus.UPDATED, now(), fresh, null, extras)
             return CatalogStatus.UPDATED
         }
 
+        settleUnchanged(capId, stored, fresh, extras)
         capCacheRepository.markVerified(capId, CatalogStatus.OK, now())
         return CatalogStatus.OK
     }
 
-    /** Pasywny przebieg: ~limit najdawniej weryfikowanych pozycji. */
-    suspend fun runIncremental(limit: Int = 50) {
-        runBatch(capCacheRepository.getCapIdsToVerify(limit))
+    /**
+     * Rok, producenci i info zmieniły się względem zapisanych — ale tylko gdy mamy wartości „przed".
+     * Dla kapsla sprzed ich wprowadzenia pierwsza weryfikacja je zapisuje, bez alarmu.
+     */
+    private fun extrasChanged(stored: CachedCap, extras: CapExtras): Boolean =
+        stored.extrasBaselined &&
+            (stored.year != extras.year ||
+                stored.producers.orEmpty() != extras.producers ||
+                stored.info.orEmpty() != extras.info)
+
+    /**
+     * Kapsel bez widocznej różnicy: porządkujemy to, co zmieniło się „pod spodem", po cichu.
+     *  - host zdjęcia (ta sama ścieżka pliku): przepisujemy adres, bo stary host może przestać
+     *    działać i kapsel straciłby miniaturę,
+     *  - sama data edycji: przepisujemy ją, żeby nie wracała przy każdym skanie,
+     *  - rok/producenci/info: zapisujemy jako „przed", jeśli jeszcze ich nie mamy (baseline).
+     * Pozostałe pola snapshotu zostają nietknięte (także kraj kapsla z wyborem producenta).
+     */
+    private suspend fun settleUnchanged(capId: Long, stored: CachedCap, fresh: CapSnapshot, extras: CapExtras) {
+        val newImage = fresh.imageUrl.takeIf { it.isNotBlank() && it != stored.imageUrl }
+        val newUpdatedAt = fresh.updatedAt.takeIf { it != stored.updatedAt }
+        val updatedAtChanged = fresh.updatedAt != stored.updatedAt
+        if (newImage != null) capCacheRepository.updateImageUrl(capId, newImage)
+        if (updatedAtChanged) capCacheRepository.updateUpdatedAt(capId, newUpdatedAt)
+        if (!stored.extrasBaselined) capCacheRepository.setExtras(capId, extras)
+        if (newImage != null || updatedAtChanged) {
+            pushSnapshot(
+                capId,
+                CapSnapshot(
+                    name = stored.name, country = stored.country,
+                    imageUrl = newImage ?: stored.imageUrl,
+                    createdAt = stored.createdAt, createdById = stored.createdById,
+                    updatedAt = if (updatedAtChanged) newUpdatedAt else stored.updatedAt
+                )
+            )
+        }
     }
 
-    /** Pełny skan (ręczny i auto-backfill po aktualizacji): wszystkie wstawione pozycje. */
-    suspend fun runFullScan(
-        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
-        isCancelled: () -> Boolean = { false },
-    ): ScanOutcome =
-        runBatch(capPositionRepository.getAllCapIds().distinct(), onProgress, isCancelled)
-
-    private suspend fun runBatch(
-        ids: List<Long>,
-        onProgress: (Int, Int) -> Unit = { _, _ -> },
-        isCancelled: () -> Boolean = { false },
-    ): ScanOutcome {
-        val total = ids.size
-        val done = AtomicInteger(0)
-        val reached = AtomicInteger(0)
-        onProgress(0, total)
-        coroutineScope {
-            ids.map { id ->
-                async {
-                    // Anulowanie sprawdzane PO zdobyciu pozwolenia, nie przed. Wszystkie korutyny
-                    // startują naraz, więc warunek przed semaforem przechodzi u każdej w ułamku
-                    // sekundy — zanim użytkownik zdąży kliknąć Anuluj. Potem czekają już za
-                    // bramką i flaga nie ma czego zatrzymać. Tutaj każda sprawdza ją ponownie,
-                    // gdy faktycznie przychodzi jej kolej.
-                    semaphore.withPermit {
-                        if (isCancelled()) return@withPermit
-                        // Awaria pojedynczego kapsla nie przerywa skanu, ale anulowanie musi
-                        // przejść dalej — patrz [runCatchingCancellable].
-                        runCatchingCancellable { verify(id) { reached.incrementAndGet() } }
-                        delay(THROTTLE_MS) // grzecznościowe tempo wobec crowncaps
-                    }
-                    if (!isCancelled()) onProgress(done.incrementAndGet(), total)
-                }
-            }.awaitAll()
+    /**
+     * Jednorazowe sprzątanie rozjazdów, które po pominięciu hosta zdjęcia nie różnią się niczym:
+     * powstały, zanim porównanie ignorowało host (patrz [sameImage]). Takie kapsle przyjmują
+     * zapamiętane świeże wartości bez udziału użytkownika, a bez zapytań do sieci.
+     * Zwraca liczbę rozwiązanych. Rozjazdy z realną różnicą zostają nietknięte.
+     */
+    suspend fun resolveCosmeticFlags(): Int {
+        var resolved = 0
+        for (cap in capCacheRepository.getFlaggedUpdatedWithFresh()) {
+            // Sama data edycji nie wymaga decyzji — patrz komentarz przy porównaniu w verify().
+            if (cap.changes().any { it.label != LABEL_EDIT_DATE }) continue
+            // „Podmieniony" bez różnicy w dacie dodania to fałszywy alarm z brakiem autora
+            // w katalogu; prawdziwa podmiana ma inną datę dodania i zostaje do decyzji.
+            if (cap.catalogStatus == CatalogStatus.SWAPPED && cap.createdAt != cap.freshCreatedAt) continue
+            if (!capCacheRepository.acceptFresh(cap.capId, now())) continue
+            resolved++
+            capCacheRepository.getOne(cap.capId)?.let { row ->
+                pushSnapshot(
+                    cap.capId,
+                    CapSnapshot(
+                        name = row.name, country = row.country, imageUrl = row.imageUrl,
+                        createdAt = row.createdAt, createdById = row.createdById,
+                        updatedAt = row.updatedAt
+                    )
+                )
+            }
         }
-        return ScanOutcome(total = total, reachedCatalog = reached.get())
+        return resolved
+    }
+
+    /**
+     * Pasywny przebieg przy wejściu na Klasery: ~limit najdawniej weryfikowanych pozycji, po
+     * jednej, w tempie wspólnego limitera. Gdy trwa przebieg „Zweryfikuj całość", nic nie robi —
+     * ten i tak obejmuje całą kolekcję, a dwa przebiegi dzieliłyby jeden limit zapytań.
+     */
+    suspend fun runIncremental(limit: Int = 50) {
+        for (id in capCacheRepository.getCapIdsToVerify(limit)) {
+            if (scanState.isRunning) return
+            rateLimiter.acquire()
+            var blocked = false
+            runCatchingCancellable {
+                verify(id, onSkipped = { if (it == SkipReason.CHALLENGE) blocked = true })
+            }
+            // Test Cloudflare blokuje każde kolejne zapytanie na 2 minuty — nie ciągniemy dalej.
+            if (blocked) return
+        }
+    }
+
+    /**
+     * Przebieg „Zweryfikuj całość": sprawdza po kolei każdy kapsel z klaserów, który nie został
+     * jeszcze sprawdzony od [sessionStart]. Nic nie pomija po cichu:
+     *  - tempo wyznacza [CatalogRateLimiter], a 429 (z dowolnego ekranu) wstrzymuje przebieg,
+     *    po czym ten sam kapsel idzie ponownie,
+     *  - inny błąd ponawia się [MAX_FAILURE_ATTEMPTS] razy; kapsel, któremu się nie udało,
+     *    jest liczony w [SessionOutcome.failed] i zostaje w kolejce na wznowienie,
+     *  - gdy [MAX_CONSECUTIVE_FAILED_CAPS] kolejnych kapsli padło, katalog jest nieosiągalny
+     *    i przebieg się przerywa ([SessionOutcome.aborted]) zamiast męczyć go tysiącem prób,
+     *  - gdy Cloudflare zażąda testu, którego nikt nie przeszedł, przebieg się wstrzymuje od razu
+     *    ([SessionOutcome.challengeBlocked]); sprawdzony kapsel nie liczy się jako pominięty,
+     *    a po przejściu testu w aplikacji wznowienie idzie dalej.
+     *
+     * Wznowienie to to samo wywołanie z tym samym [sessionStart]: kolejka z bazy zawiera już
+     * tylko kapsle bez weryfikacji nowszej niż start.
+     */
+    suspend fun runSession(
+        sessionStart: Long,
+        onProgress: (done: Int, total: Int, failed: Int) -> Unit = { _, _, _ -> },
+        isCancelled: () -> Boolean = { false },
+    ): SessionOutcome {
+        val total = capCacheRepository.countPositionedCaps()
+        val queue = capCacheRepository.getCapIdsForSession(sessionStart)
+        var done = (total - queue.size).coerceAtLeast(0)
+        var failed = 0
+        var consecutiveFailed = 0
+        onProgress(done, total, failed)
+        for (id in queue) {
+            if (isCancelled()) return SessionOutcome(total, done, failed, cancelled = true)
+            when (verifyWithRetries(id)) {
+                CapResult.CHECKED -> {
+                    done++
+                    consecutiveFailed = 0
+                }
+                CapResult.CHALLENGE -> {
+                    Log.w(TAG, "Cloudflare żąda testu — wstrzymuję przebieg na kapslu $id")
+                    return SessionOutcome(total, done, failed, challengeBlocked = true)
+                }
+                CapResult.FAILED -> {
+                    failed++
+                    if (++consecutiveFailed >= MAX_CONSECUTIVE_FAILED_CAPS) {
+                        Log.w(TAG, "$consecutiveFailed kapsli z rzędu bez odpowiedzi — przerywam przebieg")
+                        return SessionOutcome(total, done, failed, aborted = true)
+                    }
+                }
+            }
+            onProgress(done, total, failed)
+        }
+        return SessionOutcome(total, done, failed)
+    }
+
+    private enum class CapResult { CHECKED, FAILED, CHALLENGE }
+
+    /** CHECKED = katalog rozstrzygnął kapsel; FAILED = wyczerpane próby, kapsel zostaje w kolejce. */
+    private suspend fun verifyWithRetries(id: Long): CapResult {
+        var failures = 0
+        var rateLimited = 0
+        while (true) {
+            rateLimiter.acquire()
+            var skip: SkipReason? = null
+            try {
+                verify(id, onSkipped = { skip = it })
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "kapsel $id: ${e.javaClass.simpleName}: ${e.message}")
+                skip = SkipReason.FAILED
+            }
+            when (skip) {
+                null -> return CapResult.CHECKED
+                SkipReason.RATE_LIMITED ->
+                    // Limiter już wstrzymał kolejne zapytania; ten sam kapsel idzie od nowa.
+                    if (++rateLimited > MAX_RATE_LIMIT_RETRIES) return CapResult.FAILED
+                // Ponowienie nic nie da: test Cloudflare wymaga człowieka z aplikacją na ekranie.
+                SkipReason.CHALLENGE -> return CapResult.CHALLENGE
+                SkipReason.FAILED -> {
+                    if (++failures >= MAX_FAILURE_ATTEMPTS) return CapResult.FAILED
+                    delay(RETRY_BACKOFF_MS * failures)
+                }
+            }
+        }
     }
 
     private suspend fun writeSnapshot(capId: Long, s: CapSnapshot) =
@@ -188,12 +375,17 @@ class CollectionVerifier @Inject constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            Log.w(TAG, "wyjątek przy weryfikacji: ${e.javaClass.simpleName}: ${e.message}")
             null
         }
 
     private fun now() = System.currentTimeMillis()
 
     private companion object {
-        const val THROTTLE_MS = 120L
+        const val TAG = "CCI_VERIFY"
+        const val MAX_FAILURE_ATTEMPTS = 3
+        const val MAX_RATE_LIMIT_RETRIES = 20
+        const val MAX_CONSECUTIVE_FAILED_CAPS = 15
+        const val RETRY_BACKOFF_MS = 2_000L
     }
 }

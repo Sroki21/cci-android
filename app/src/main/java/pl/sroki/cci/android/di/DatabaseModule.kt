@@ -32,7 +32,9 @@ object DatabaseModule {
                 CciDatabase.MIGRATION_6_7,
                 CciDatabase.MIGRATION_7_8,
                 CciDatabase.MIGRATION_8_9,
-                CciDatabase.MIGRATION_9_10
+                CciDatabase.MIGRATION_9_10,
+                CciDatabase.MIGRATION_10_11,
+                CciDatabase.MIGRATION_11_12
             )
             // Bez fallbackToDestructiveMigration: jedna zapomniana migracja przy podbiciu wersji
             // kasowała CAŁĄ bazę użytkownika po cichu. Zalogowanemu odbudowałby ją restoreIfEmpty,

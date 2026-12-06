@@ -80,7 +80,8 @@ object NetworkModule {
         cookieJar: PersistentCookieJar,
         sessionRepository: SessionRepository,
         sessionRefresher: Lazy<SessionRefresher>,
-        clearanceStore: ClearanceStore
+        clearanceStore: ClearanceStore,
+        rateLimiter: pl.sroki.cci.android.data.CatalogRateLimiter
     ): OkHttpClient {
         val builder = baseClient.newBuilder()
             // MUSI być pierwszy: jego ponowienie przechodzi jeszcze raz przez interceptory
@@ -94,6 +95,9 @@ object NetworkModule {
             .addInterceptor(BearerTokenInterceptor(sessionRepository))
             .addInterceptor(CsrfInterceptor(cookieJar))
             .addInterceptor(ProductFilterInterceptor())
+            // Limit 60/min jest wspólny dla całej aplikacji — 429 z dowolnego ekranu wstrzymuje
+            // też skan weryfikacji.
+            .addInterceptor(pl.sroki.cci.android.data.datasource.remote.RateLimitInterceptor(rateLimiter))
             .addNetworkInterceptor(LocaleCookieInterceptor())
         if (BuildConfig.DEBUG) {
             builder.addNetworkInterceptor(loggingInterceptor(HttpLoggingInterceptor.Level.BODY))

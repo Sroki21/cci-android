@@ -15,14 +15,12 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import pl.sroki.cci.android.BuildConfig
 import pl.sroki.cci.android.data.AuthRepository
 import pl.sroki.cci.android.data.CapCacheRepository
-import pl.sroki.cci.android.data.CollectionVerifier
+import pl.sroki.cci.android.data.CapPositionRepository
 import pl.sroki.cci.android.data.FirestoreRestoreUseCase
 import pl.sroki.cci.android.data.RestoreResult
 import pl.sroki.cci.android.data.SessionRepository
-import pl.sroki.cci.android.data.VerificationPrefs
 import javax.inject.Inject
 
 data class HomeUiState(
@@ -39,9 +37,8 @@ class HomeViewModel @Inject constructor(
     private val sessionRepository: SessionRepository,
     private val authRepository: AuthRepository,
     private val firestoreRestoreUseCase: FirestoreRestoreUseCase,
-    private val collectionVerifier: CollectionVerifier,
-    private val verificationPrefs: VerificationPrefs,
-    capCacheRepository: CapCacheRepository
+    capCacheRepository: CapCacheRepository,
+    capPositionRepository: CapPositionRepository
 ) : ViewModel() {
 
     val uiState: StateFlow<HomeUiState> = combine(
@@ -59,22 +56,9 @@ class HomeViewModel @Inject constructor(
     val flaggedCount: StateFlow<Int> = capCacheRepository.flaggedCountFlow()
         .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
 
-    init {
-        // Jednorazowy backfill snapshotu/fingerprintu po aktualizacji (ustanawia baseline 4126 kapsli).
-        if (verificationPrefs.backfilledVersion < BuildConfig.VERSION_CODE) {
-            viewModelScope.launch {
-                val outcome = runCatching { collectionVerifier.runFullScan() }.getOrNull()
-                // Wersję oznaczamy jako zbackfillowaną TYLKO po skanie, który dotarł do katalogu.
-                // Gdy sieć leży albo Cloudflare blokuje, wszystkie verify() padają, runFullScan
-                // kończy się „normalnie", a wcześniej i tak zapisywaliśmy wersję — baseline nigdy
-                // się nie ustanawiał i nie było ponowienia. Teraz nieudany skan zostawia wersję
-                // niezaznaczoną, więc backfill dokończy się przy następnym wejściu na ekran.
-                if (outcome?.healthy == true) {
-                    verificationPrefs.backfilledVersion = BuildConfig.VERSION_CODE
-                }
-            }
-        }
-    }
+    // Licznik przy „Zakupione" — ukrywany w UI, gdy 0.
+    val purchasedCount: StateFlow<Int> = capPositionRepository.purchasedOutsideBindersCountFlow()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
 
     var isSyncDialogOpen by mutableStateOf(false)
         private set

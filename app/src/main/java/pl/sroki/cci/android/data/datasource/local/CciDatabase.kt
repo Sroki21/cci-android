@@ -17,7 +17,7 @@ import pl.sroki.cci.android.data.datasource.local.entity.CountryFlag
 
 @Database(
     entities = [Binder::class, BinderPage::class, CapPosition::class, CapCache::class, CountryFlag::class],
-    version = 10,
+    version = 12,
     exportSchema = true
 )
 abstract class CciDatabase : RoomDatabase() {
@@ -133,6 +133,34 @@ abstract class CciDatabase : RoomDatabase() {
                 // i flaggedCapsFlow to Flow przeliczane po każdej zmianie obu tabel, czyli pełny
                 // skan cap_position w kółko przez cały skan weryfikacji.
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_cap_position_cap_id` ON `cap_position` (`cap_id`)")
+            }
+        }
+        val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Świeże wartości katalogu przy rozjeździe (patrz CapCache.freshName). Wszystkie
+                // nullable bez domyślnej wartości: istniejące rozjazdy zostają bez szczegółów,
+                // dopóki kapsel nie zostanie zweryfikowany ponownie.
+                db.execSQL("ALTER TABLE `cap_cache` ADD COLUMN `fresh_name` TEXT")
+                db.execSQL("ALTER TABLE `cap_cache` ADD COLUMN `fresh_country` TEXT")
+                db.execSQL("ALTER TABLE `cap_cache` ADD COLUMN `fresh_image_url` TEXT")
+                db.execSQL("ALTER TABLE `cap_cache` ADD COLUMN `fresh_created_at` TEXT")
+                db.execSQL("ALTER TABLE `cap_cache` ADD COLUMN `fresh_created_by_id` INTEGER")
+                db.execSQL("ALTER TABLE `cap_cache` ADD COLUMN `fresh_updated_at` TEXT")
+                db.execSQL("ALTER TABLE `cap_cache` ADD COLUMN `fresh_producer` TEXT")
+            }
+        }
+        val MIGRATION_11_12 = object : Migration(11, 12) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Rok, producenci i info śledzone dla wszystkich kapsli. Istniejące wiersze nie
+                // mają wartości „przed", więc extras_baselined = 0: pierwsza weryfikacja po
+                // aktualizacji tylko je zapisze, bez flagowania.
+                db.execSQL("ALTER TABLE `cap_cache` ADD COLUMN `year` INTEGER")
+                db.execSQL("ALTER TABLE `cap_cache` ADD COLUMN `producers` TEXT")
+                db.execSQL("ALTER TABLE `cap_cache` ADD COLUMN `info` TEXT")
+                db.execSQL("ALTER TABLE `cap_cache` ADD COLUMN `extras_baselined` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `cap_cache` ADD COLUMN `fresh_year` INTEGER")
+                db.execSQL("ALTER TABLE `cap_cache` ADD COLUMN `fresh_producers` TEXT")
+                db.execSQL("ALTER TABLE `cap_cache` ADD COLUMN `fresh_info` TEXT")
             }
         }
     }

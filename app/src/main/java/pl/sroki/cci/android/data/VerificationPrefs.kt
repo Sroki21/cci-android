@@ -6,18 +6,26 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
 
-/** Trwała flaga sterująca jednorazowym backfillem snapshotu po aktualizacji aplikacji. */
+/**
+ * Trwały stan przebiegu „Zweryfikuj całość". Pozwala wznowić przerwany przebieg (Anuluj,
+ * zabicie aplikacji, restart telefonu) zamiast zaczynać od zera.
+ */
 @Singleton
 class VerificationPrefs @Inject constructor(
     @ApplicationContext context: Context
 ) {
     private val prefs = context.getSharedPreferences("collection_verification", Context.MODE_PRIVATE)
 
-    var backfilledVersion: Int
-        get() = prefs.getInt(KEY_BACKFILLED_VERSION, 0)
-        set(value) = prefs.edit { putInt(KEY_BACKFILLED_VERSION, value) }
+    /**
+     * Moment rozpoczęcia ostatniego przebiegu (ms od epoki), 0 = brak. Kapsel jest „zrobiony"
+     * w tym przebiegu, gdy ma datę weryfikacji nowszą niż ta wartość — nie trzeba więc osobno
+     * pamiętać, które kapsle już przeszły.
+     */
+    var sessionStartedAt: Long
+        get() = prefs.getLong(KEY_SESSION_STARTED_AT, 0L)
+        set(value) = prefs.edit { putLong(KEY_SESSION_STARTED_AT, value) }
 
     private companion object {
-        const val KEY_BACKFILLED_VERSION = "backfilled_version"
+        const val KEY_SESSION_STARTED_AT = "session_started_at"
     }
 }

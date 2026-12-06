@@ -114,4 +114,78 @@ class CapPositionWriteOrderTest {
             firestore.scheduleCreate(UID, NEW_DOC_ID, PAGE_FS_ID, 4, CAP_ID, any(), any())
         }
     }
+
+    // ----- Podmiana kapsla w tym samym miejscu klasera -----
+
+    private val staryWKlaserze
+        get() = CapPosition(id = 1L, binderPageId = PAGE_ID, position = 7, capId = CAP_ID, firestoreId = "pos-fs-stary")
+
+    @Test
+    fun `podmiana — nowy zajmuje to samo miejsce, a chmura dostaje zmiane po Roomie`() = runTest {
+        val nowyId = 999L
+        coEvery { dao.getByCapId(CAP_ID) } returns staryWKlaserze
+        coEvery { dao.getByCapId(nowyId) } returns null
+
+        repo.replaceCap(CAP_ID, nowyId)
+
+        coVerifyOrder {
+            dao.reassignFull(
+                CAP_ID,
+                match { it.binderPageId == PAGE_ID && it.position == 7 && it.capId == nowyId }
+            )
+            firestore.scheduleDelete(UID, "pos-fs-stary")
+            firestore.scheduleCreate(UID, NEW_DOC_ID, PAGE_FS_ID, 7, nowyId, any(), any())
+        }
+    }
+
+    @Test
+    fun `podmiana — stary wraca na liste zakupionych, a nowy z niej schodzi`() = runTest {
+        val nowyId = 999L
+        coEvery { dao.getByCapId(CAP_ID) } returns staryWKlaserze
+        coEvery { dao.getByCapId(nowyId) } returns null
+
+        repo.replaceCap(CAP_ID, nowyId)
+
+        coVerify(exactly = 1) { purchased.add(CAP_ID) }
+        coVerify(exactly = 1) { purchased.remove(nowyId) }
+    }
+
+    @Test
+    fun `podmiana na kapsel juz przypiety jest odrzucona bez zmian`() = runTest {
+        val nowyId = 999L
+        coEvery { dao.getByCapId(CAP_ID) } returns staryWKlaserze
+        coEvery { dao.getByCapId(nowyId) } returns
+            CapPosition(id = 2L, binderPageId = PAGE_ID, position = 8, capId = nowyId, firestoreId = null)
+
+        val wynik = runCatching { repo.replaceCap(CAP_ID, nowyId) }
+
+        assertTrue(wynik.exceptionOrNull() is IllegalStateException)
+        coVerify(exactly = 0) { dao.reassignFull(any(), any()) }
+        coVerify(exactly = 0) { firestore.scheduleDelete(any(), any()) }
+    }
+
+    @Test
+    fun `podmiana kapsla, ktory nie jest w klaserze, jest odrzucona`() = runTest {
+        coEvery { dao.getByCapId(CAP_ID) } returns null
+
+        val wynik = runCatching { repo.replaceCap(CAP_ID, 999L) }
+
+        assertTrue(wynik.exceptionOrNull() is IllegalStateException)
+        coVerify(exactly = 0) { dao.reassignFull(any(), any()) }
+    }
+
+    @Test
+    fun `nieudana podmiana nie rusza chmury ani listy zakupionych`() = runTest {
+        val nowyId = 999L
+        coEvery { dao.getByCapId(CAP_ID) } returns staryWKlaserze
+        coEvery { dao.getByCapId(nowyId) } returns null
+        coEvery { dao.reassignFull(any(), any()) } throws mockk<SQLiteConstraintException>(relaxed = true)
+
+        val wynik = runCatching { repo.replaceCap(CAP_ID, nowyId) }
+
+        assertTrue(wynik.isFailure)
+        coVerify(exactly = 0) { firestore.scheduleDelete(any(), any()) }
+        coVerify(exactly = 0) { firestore.scheduleCreate(any(), any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) { purchased.add(any()) }
+    }
 }

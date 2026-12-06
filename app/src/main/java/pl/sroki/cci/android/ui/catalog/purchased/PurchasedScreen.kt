@@ -3,6 +3,7 @@ package pl.sroki.cci.android.ui.catalog.purchased
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -18,6 +19,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -42,9 +44,10 @@ fun PurchasedScreen(
     val viewModel = hiltViewModel<PurchasedViewModel>()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
+    val total = (uiState as? PurchasedUiState.Success)?.total ?: 0
     Scaffold(topBar = {
         TopAppBar(
-            title = { Text("Zakupione") },
+            title = { Text(if (total > 0) "Zakupione ($total)" else "Zakupione") },
             navigationIcon = {
                 IconButton(onClick = onBack) {
                     Icon(
@@ -62,7 +65,7 @@ fun PurchasedScreen(
                     ErrorWithRetry(message = state.message, onRetry = viewModel::load)
                 is PurchasedUiState.Success ->
                     if (state.caps.isEmpty()) EmptyPurchased()
-                    else PurchasedGrid(state.caps, onCapClick)
+                    else PurchasedGrid(state.caps, state.unavailable, viewModel::load, onCapClick)
             }
         }
     }
@@ -85,7 +88,12 @@ private fun EmptyPurchased() {
 }
 
 @Composable
-private fun PurchasedGrid(caps: List<Cap>, onCapClick: (Cap) -> Unit) {
+private fun PurchasedGrid(
+    caps: List<Cap>,
+    unavailable: Int,
+    onRetry: () -> Unit,
+    onCapClick: (Cap) -> Unit
+) {
     val grouped = remember(caps) {
         caps.groupBy { it.country }
             .entries
@@ -98,6 +106,22 @@ private fun PurchasedGrid(caps: List<Cap>, onCapClick: (Cap) -> Unit) {
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         contentPadding = PaddingValues(8.dp)
     ) {
+        if (unavailable > 0) {
+            item(key = "unavailable", span = { GridItemSpan(maxLineSpan) }) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Nie udało się pobrać $unavailable kapsli",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = onRetry) { Text("Ponów") }
+                }
+            }
+        }
         grouped.forEach { (country, kapsle) ->
             item(
                 key = "header_$country",

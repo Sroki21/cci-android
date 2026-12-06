@@ -30,13 +30,19 @@ import pl.sroki.cci.android.data.datasource.remote.firestore.ProducerSelection
 import pl.sroki.cci.android.data.model.CapBinderInfo
 import pl.sroki.cci.android.di.ApplicationScope
 import pl.sroki.cci.android.model.BinderSuggestion
+import pl.sroki.cci.android.model.Cap
 import pl.sroki.cci.android.model.CapExtended
 import pl.sroki.cci.android.model.Producer
+import pl.sroki.cci.android.model.toExtras
 import pl.sroki.cci.android.model.toSnapshot
 import javax.inject.Inject
 import kotlin.coroutines.cancellation.CancellationException
 import pl.sroki.cci.android.model.binder.CatalogStatus
+import pl.sroki.cci.android.model.binder.ExtraValues
+import pl.sroki.cci.android.model.binder.FieldChange
+import pl.sroki.cci.android.model.binder.FieldValues
 import pl.sroki.cci.android.model.binder.POSITIONS_PER_PAGE
+import pl.sroki.cci.android.model.binder.diffFields
 
 enum class CapStatus { IN_COLLECTION, PURCHASED, MISSING }
 
@@ -90,7 +96,28 @@ class CapDetailViewModel @Inject constructor(
         private set
 
     // Co dokładnie się zmieniło (label -> "przed → po"), do wyświetlenia w banerze rozjazdu.
-    var catalogChanges: List<Pair<String, String>> by mutableStateOf(emptyList())
+    var catalogChanges: List<FieldChange> by mutableStateOf(emptyList())
+        private set
+
+    /**
+     * Zapisany stan kapsla (to, czego użytkownik szuka w katalogu po podmianie) — tylko dla
+     * kapsla w klaserze z rozjazdem; null w pozostałych przypadkach.
+     */
+    var storedForSearch: CachedCap? by mutableStateOf(null)
+        private set
+
+    /** Kandydaci z katalogu do podmiany; null = jeszcze nie szukano (okno zamknięte). */
+    var candidates: List<Cap>? by mutableStateOf(null)
+        private set
+    var candidatesLoading: Boolean by mutableStateOf(false)
+        private set
+    var candidatesError: String? by mutableStateOf(null)
+        private set
+    var isReplacing: Boolean by mutableStateOf(false)
+        private set
+
+    /** Numer kapsla, którym podmieniono bieżący — ekran pokazuje potwierdzenie i wraca. */
+    var replacedWithId: Long? by mutableStateOf(null)
         private set
 
     private var pagesJob: Job? = null
@@ -125,6 +152,85 @@ class CapDetailViewModel @Inject constructor(
 
     fun dismissError() { assignmentError = null }
 
+    /**
+     * Szuka w katalogu kapsla, który mógł zastąpić zapisany — po zapisanej nazwie, a kraj
+     * (jeśli się zgadza) wynosi kandydata na górę listy. Jedno zapytanie o listę, bez ciągnięcia
+     * szczegółów każdego wyniku, żeby nie obciążać limitu zapytań.
+     */
+    fun findInCatalog() {
+        val source = storedForSearch ?: return
+        val query = source.name.trim()
+        if (query.isBlank()) {
+            candidates = emptyList()
+            candidatesError = "Brak zapisanej nazwy kapsla, po której można szukać"
+            return
+        }
+        viewModelScope.launch {
+            candidatesLoading = true
+            candidatesError = null
+            try {
+                val page = repository.getByQuery(query)
+                candidates = page.data
+                    .filter { it.id != source.capId }
+                    .sortedByDescending { it.country.equals(source.country, ignoreCase = true) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                candidates = emptyList()
+                candidatesError = "Nie udało się przeszukać katalogu"
+            } finally {
+                candidatesLoading = false
+            }
+        }
+    }
+
+    fun dismissFind() {
+        candidates = null
+        candidatesError = null
+    }
+
+    /**
+     * Podmienia bieżący (rozjechany) kapsel na [candidate] w tym samym miejscu klasera. Stary
+     * zostaje w kolekcji konta i wraca na listę Zakupione; nowy trafia do klasera (i do kolekcji
+     * konta, jeśli jeszcze go tam nie ma). Z `externalScope` z tego samego powodu co zapis
+     * przypisania: wyjście z ekranu w trakcie nie może zostawić kolekcji w połowie zmiany.
+     */
+    fun replaceWith(candidate: Cap) {
+        val oldId = storedForSearch?.capId ?: return
+        if (isReplacing) return
+        viewModelScope.launch {
+            isReplacing = true
+            assignmentError = null
+            try {
+                externalScope.async {
+                    val newCap = repository.getById(candidate.id)
+                    val newId = newCap.id.toLong()
+                    val snapshot = newCap.toSnapshot()
+                    if (!newCap.isInCollection) repository.addToCollection(newCap.id)
+                    capCacheRepository.upsertSnapshot(
+                        newId, snapshot.name, snapshot.country, snapshot.imageUrl,
+                        snapshot.createdAt, snapshot.createdById, snapshot.updatedAt
+                    )
+                    capCacheRepository.setExtras(newId, newCap.toExtras())
+                    capCacheRepository.markVerified(newId, CatalogStatus.OK, System.currentTimeMillis())
+                    capPositionRepository.replaceCap(oldId, newId, snapshot)
+                    // Stary nie ma już pozycji, ale jego rozjazd nie może wisieć w Roomie.
+                    capCacheRepository.markVerified(oldId, CatalogStatus.OK, System.currentTimeMillis())
+                }.await()
+                candidates = null
+                replacedWithId = candidate.id
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IllegalStateException) {
+                assignmentError = e.message ?: "Nie udało się podmienić kapsla"
+            } catch (e: Exception) {
+                assignmentError = "Nie udało się podmienić kapsla"
+            } finally {
+                isReplacing = false
+            }
+        }
+    }
+
     /** Rozjazd: zachowaj mój snapshot — tylko oznacz jako rozstrzygnięty. */
     fun keepSnapshot() {
         val capId = (capDetailUiState as? CapDetailUiState.Success)?.cap?.id?.toLong() ?: return
@@ -157,6 +263,8 @@ class CapDetailViewModel @Inject constructor(
             capCacheRepository.upsertSnapshot(
                 capId, s.name, s.country, s.imageUrl, s.createdAt, s.createdById, s.updatedAt
             )
+            // Rok/producenci/info też są „przed" — bez tego ta sama zmiana wracałaby przy skanie.
+            capCacheRepository.setExtras(capId, current.cap.toExtras())
             capCacheRepository.markVerified(capId, CatalogStatus.OK, System.currentTimeMillis())
             // Snapshot w Firestore musi nadążyć za tym w Roomie, a cicha porażka cofa nas
             // dokładnie do stanu sprzed poprawki, tyle że bez śladu, że tak się stało.
@@ -221,29 +329,25 @@ class CapDetailViewModel @Inject constructor(
      * porównania co w CollectionVerifier.verify(), ale zwrócona jako lista do wyświetlenia
      * użytkownikowi zamiast tylko statusu.
      */
-    private fun computeChanges(stored: CachedCap, cap: CapExtended): List<Pair<String, String>> {
-        val freshName = cap.description ?: ""
-        val freshUpdatedAt = cap.updatedAt?.toString()
+    private fun computeChanges(stored: CachedCap, cap: CapExtended): List<FieldChange> {
         val matchedProducer = stored.selectedProducerId?.let { id -> cap.producers.firstOrNull { it.id == id } }
-        val freshCountry = matchedProducer?.country?.name ?: cap.country.name
-
-        val changes = mutableListOf<Pair<String, String>>()
-        if (stored.name.isNotBlank() && stored.name != freshName) {
-            changes += "Tekst" to "${stored.name} → $freshName"
-        }
-        if (stored.country.isNotBlank() && stored.country != freshCountry) {
-            changes += "Kraj" to "${stored.country} → $freshCountry"
-        }
-        if (matchedProducer != null && stored.producer.isNotBlank() && stored.producer != matchedProducer.name) {
-            changes += "Producent" to "${stored.producer} → ${matchedProducer.name}"
-        }
-        if (stored.imageUrl.isNotBlank() && stored.imageUrl != cap.imageUrl) {
-            changes += "Zdjęcie" to "zmienione"
-        }
-        if (stored.updatedAt != null && stored.updatedAt != freshUpdatedAt) {
-            changes += "Data edycji w katalogu" to "zaktualizowana"
-        }
-        return changes
+        return diffFields(
+            before = FieldValues(
+                name = stored.name, country = stored.country, producer = stored.producer,
+                imageUrl = stored.imageUrl, createdAt = stored.createdAt, updatedAt = stored.updatedAt,
+                extras = stored.extras
+            ),
+            after = FieldValues(
+                name = cap.description ?: "",
+                country = matchedProducer?.country?.name ?: cap.country.name,
+                producer = matchedProducer?.name ?: stored.producer,
+                imageUrl = cap.imageUrl,
+                createdAt = cap.createdAt.toString(),
+                updatedAt = cap.updatedAt?.toString(),
+                extras = cap.toExtras().let { ExtraValues(it.year, it.producers, it.info) }
+            ),
+            producerTracked = matchedProducer != null
+        )
     }
 
     private fun saveAssignment() {
@@ -393,8 +497,20 @@ class CapDetailViewModel @Inject constructor(
                 // odpięciach. Bez tego warunku baner wracał na kapslu bez klasera, z akcjami,
                 // które nic już nie robiły.
                 catalogStatus = if (binderInfo != null) stored?.catalogStatus else null
+                storedForSearch = if (binderInfo != null) stored else null
                 catalogChanges =
                     if (binderInfo != null && stored != null) computeChanges(stored, cap) else emptyList()
+                // Rozjazd sprzed zapamiętywania świeżych wartości: skoro mamy je właśnie z katalogu,
+                // zapisujemy je, żeby lista weryfikacji też pokazała „było → jest" i „Zaakceptuj nowy"
+                // z listy działało bez zapytania do sieci. Status i snapshot zostają nietknięte.
+                if (binderInfo != null && stored != null && !stored.hasFresh &&
+                    (stored.catalogStatus == CatalogStatus.UPDATED || stored.catalogStatus == CatalogStatus.SWAPPED)
+                ) {
+                    val matched = stored.selectedProducerId?.let { pid -> cap.producers.firstOrNull { it.id == pid } }
+                    runCatching {
+                        capCacheRepository.storeFresh(id.toLong(), cap.toSnapshot(), matched?.name, cap.toExtras())
+                    }
+                }
                 CapDetailUiState.Success(cap = cap, status = status, binderInfo = binderInfo)
             } catch (e: CancellationException) {
                 throw e

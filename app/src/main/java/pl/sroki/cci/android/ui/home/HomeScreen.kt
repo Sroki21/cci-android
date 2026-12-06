@@ -63,6 +63,7 @@ fun HomeScreen(
     val vm = hiltViewModel<HomeViewModel>()
     val uiState by vm.uiState.collectAsStateWithLifecycle()
     val flaggedCount by vm.flaggedCount.collectAsStateWithLifecycle()
+    val purchasedCount by vm.purchasedCount.collectAsStateWithLifecycle()
 
     var query by remember { mutableStateOf("") }
     var logoutDialogOpen by remember { mutableStateOf(false) }
@@ -166,7 +167,10 @@ fun HomeScreen(
                 onClick(Screen.AdvancedSearch)
             }
             if (uiState.isLoggedIn) {
-                NavigationItem(text = "Zakupione", icon = Icons.Filled.ShoppingCart) {
+                NavigationItem(
+                    text = if (purchasedCount > 0) "Zakupione ($purchasedCount)" else "Zakupione",
+                    icon = Icons.Filled.ShoppingCart
+                ) {
                     onClick(Screen.Purchased)
                 }
                 NavigationItem(text = "Statystyki", icon = Icons.Filled.BarChart) {

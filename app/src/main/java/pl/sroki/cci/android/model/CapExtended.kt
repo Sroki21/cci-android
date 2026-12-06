@@ -48,6 +48,12 @@ fun CapExtended.toSnapshot() = pl.sroki.cci.android.data.model.CapSnapshot(
     updatedAt = updatedAt?.toString()
 )
 
+fun CapExtended.toExtras() = pl.sroki.cci.android.data.model.CapExtras(
+    year = year,
+    producers = producers.map { it.name.trim() }.filter { it.isNotEmpty() }.sorted().joinToString(", "),
+    info = (info ?: "").trim()
+)
+
 fun CapExtended.toCap() = Cap(
     id = id.toLong(),
     description = description,

@@ -40,14 +40,163 @@ import pl.sroki.cci.android.ui.theme.StatusInCollection
 import pl.sroki.cci.android.ui.theme.StatusMissing
 import pl.sroki.cci.android.ui.theme.StatusPurchased
 import pl.sroki.cci.android.model.binder.CatalogStatus
+import pl.sroki.cci.android.model.binder.FieldChange
+import pl.sroki.cci.android.model.binder.CachedCap
+import pl.sroki.cci.android.model.Cap
+import android.widget.Toast
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import coil.compose.AsyncImage
+
+/** Jedno pole rozjazdu: etykieta, a pod nią „było" i „jest" (dla zdjęcia dwa obrazy obok siebie). */
+@Composable
+private fun ChangeRow(change: FieldChange) {
+    val color = MaterialTheme.colorScheme.onErrorContainer
+    Column {
+        Text(
+            text = change.label,
+            color = color,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.Bold
+        )
+        if (change.isImage) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalAlignment = Alignment.Top
+            ) {
+                ChangeImage(change.before, "Było")
+                ChangeImage(change.after, "Jest")
+            }
+        } else {
+            Text("Było: ${change.before}", color = color, style = MaterialTheme.typography.bodyMedium)
+            Text("Jest: ${change.after}", color = color, style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+}
+
+@Composable
+private fun ChangeImage(url: String, caption: String) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        AsyncImage(
+            model = url.ifBlank { null },
+            contentDescription = "Zdjęcie: ${caption.lowercase()}",
+            modifier = Modifier.size(120.dp).clip(RoundedCornerShape(6.dp))
+        )
+        Text(
+            text = caption,
+            color = MaterialTheme.colorScheme.onErrorContainer,
+            style = MaterialTheme.typography.labelMedium
+        )
+    }
+}
+
+/** Okno „Znajdź w katalogu": zapisany kapsel (do porównania wzrokiem) i lista kandydatów z katalogu. */
+@Composable
+private fun FindInCatalogDialog(
+    source: CachedCap,
+    candidates: List<Cap>?,
+    loading: Boolean,
+    error: String?,
+    onPick: (Cap) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Znajdź w katalogu") },
+        text = {
+            Column {
+                Text("Szukam kapsla, który zastąpił zapisany:", style = MaterialTheme.typography.bodySmall)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(vertical = 8.dp)
+                ) {
+                    AsyncImage(
+                        model = source.imageUrl.ifBlank { null },
+                        contentDescription = "Zapisany kapsel",
+                        modifier = Modifier.size(64.dp).clip(RoundedCornerShape(6.dp))
+                    )
+                    Column(Modifier.padding(start = 12.dp)) {
+                        Text(
+                            source.name.ifBlank { "Kapsel ${source.capId}" },
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(source.country, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                HorizontalDivider()
+                when {
+                    loading -> Box(
+                        Modifier.fillMaxWidth().padding(24.dp),
+                        contentAlignment = Alignment.Center
+                    ) { CircularProgressIndicator() }
+                    error != null -> Text(
+                        error,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(top = 8.dp)
+                    )
+                    candidates.isNullOrEmpty() -> Text(
+                        "Nic nie znaleziono pod tą nazwą.",
+                        modifier = Modifier.padding(top = 8.dp)
+                    )
+                    else -> LazyColumn(Modifier.heightIn(max = 320.dp)) {
+                        items(candidates, key = { it.id }) { candidate ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onPick(candidate) }
+                                    .padding(vertical = 8.dp)
+                            ) {
+                                AsyncImage(
+                                    model = candidate.imageUrl.ifBlank { null },
+                                    contentDescription = "Zdjęcie kapsla ${candidate.id}",
+                                    modifier = Modifier.size(48.dp).clip(RoundedCornerShape(4.dp))
+                                )
+                                Column(Modifier.padding(start = 12.dp)) {
+                                    Text(
+                                        "${candidate.id} · ${candidate.description.orEmpty().ifBlank { "bez nazwy" }}",
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                    Text(
+                                        if (candidate.country.equals(source.country, ignoreCase = true)) {
+                                            "${candidate.country} · ten sam kraj"
+                                        } else {
+                                            candidate.country
+                                        },
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                            }
+                            HorizontalDivider()
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Zamknij") } },
+    )
+}
 
 @Composable
 private fun DriftBanner(
     status: CatalogStatus?,
-    changes: List<Pair<String, String>>,
+    changes: List<FieldChange>,
     onKeep: () -> Unit,
     onAccept: () -> Unit,
     onUnlink: () -> Unit,
+    onFindInCatalog: () -> Unit,
 ) {
     // Wyczerpujacy when — nowy status w CatalogStatus wymusi decyzje, czy pokazac tu baner.
     val message = when (status) {
@@ -68,18 +217,23 @@ private fun DriftBanner(
                 color = MaterialTheme.colorScheme.onErrorContainer,
                 style = MaterialTheme.typography.bodyMedium
             )
-            if (status == CatalogStatus.UPDATED && changes.isNotEmpty()) {
+            if ((status == CatalogStatus.UPDATED || status == CatalogStatus.SWAPPED) && changes.isNotEmpty()) {
+                // Przewijalne i z limitem wysokości: zdjęcia „było / jest" są duże, a pod banerem
+                // musi się jeszcze zmieścić reszta szczegółów kapsla.
                 androidx.compose.foundation.layout.Column(
-                    Modifier.padding(top = 4.dp),
+                    Modifier
+                        .padding(top = 8.dp)
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    changes.forEach { (label, diff) ->
-                        Text(
-                            text = "$label: $diff",
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
+                    changes.forEach { change -> ChangeRow(change) }
                 }
+            }
+            if (status == CatalogStatus.SWAPPED) {
+                // Pod tym ID jest inny kapsel; właściwy mógł dostać inny numer. Szukamy go po
+                // zapisanej nazwie i kraju, żeby użytkownik nie musiał zgadywać numeru.
+                TextButton(onClick = onFindInCatalog) { Text("Znajdź w katalogu") }
             }
             Row {
                 // PRODUCER_REMOVED wynika z wiszącego selectedProducerId, którego ani „Zachowaj",
@@ -115,6 +269,20 @@ fun CapDetailScreen(
 
     LaunchedEffect(id) {
         viewModel.getCap(id)
+    }
+
+    var confirmCandidate by remember { mutableStateOf<Cap?>(null) }
+    var showFind by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+
+    // Po podmianie ten numer nie ma już miejsca w klaserze — informujemy i wracamy do listy.
+    LaunchedEffect(viewModel.replacedWithId) {
+        val newId = viewModel.replacedWithId ?: return@LaunchedEffect
+        Toast.makeText(
+            context, "Podmieniono na kapsel $newId. Stary wrócił na listę Zakupione.",
+            Toast.LENGTH_LONG
+        ).show()
+        onBack()
     }
 
     LaunchedEffect(viewModel.assignmentError) {
@@ -196,12 +364,55 @@ fun CapDetailScreen(
                 }
                 is CapDetailUiState.Loading -> FullSizeLoader()
                 is CapDetailUiState.Success -> Column {
+                    viewModel.storedForSearch?.let { source ->
+                        if (showFind && (viewModel.candidates != null || viewModel.candidatesLoading)) {
+                            FindInCatalogDialog(
+                                source = source,
+                                candidates = viewModel.candidates,
+                                loading = viewModel.candidatesLoading,
+                                error = viewModel.candidatesError,
+                                onPick = { confirmCandidate = it },
+                                onDismiss = { showFind = false; viewModel.dismissFind() },
+                            )
+                        }
+                        confirmCandidate?.let { candidate ->
+                            val place = uiState.binderInfo?.let {
+                                "klaser \"${it.binderName}\", strona ${it.pageNumber}, pozycja ${it.position}"
+                            } ?: "to samo miejsce w klaserze"
+                            AlertDialog(
+                                onDismissRequest = { confirmCandidate = null },
+                                title = { Text("Podmienić kapsel?") },
+                                text = {
+                                    Text(
+                                        "W miejscu: $place\n\n" +
+                                            "kapsel ${source.capId} zostanie zastąpiony kapslem ${candidate.id} " +
+                                            "(${candidate.description.orEmpty().ifBlank { "bez nazwy" }}, ${candidate.country}).\n\n" +
+                                            "Stary kapsel zostaje w kolekcji i wraca na listę Zakupione."
+                                    )
+                                },
+                                confirmButton = {
+                                    TextButton(onClick = {
+                                        viewModel.replaceWith(candidate)
+                                        confirmCandidate = null
+                                        showFind = false
+                                    }) { Text("Podmień") }
+                                },
+                                dismissButton = {
+                                    TextButton(onClick = { confirmCandidate = null }) { Text("Anuluj") }
+                                },
+                            )
+                        }
+                    }
                     DriftBanner(
                         status = viewModel.catalogStatus,
                         changes = viewModel.catalogChanges,
                         onKeep = viewModel::keepSnapshot,
                         onAccept = viewModel::acceptNew,
                         onUnlink = viewModel::unlinkFlagged,
+                        onFindInCatalog = {
+                            showFind = true
+                            viewModel.findInCatalog()
+                        },
                     )
                     CapDetailView(
                         cap = uiState.cap,

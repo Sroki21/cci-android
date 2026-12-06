@@ -4,130 +4,160 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import pl.sroki.cci.android.data.CapCacheRepository
 import pl.sroki.cci.android.data.CapPositionRepository
-import pl.sroki.cci.android.data.CollectionVerifier
-import pl.sroki.cci.android.data.ScanOutcome
+import pl.sroki.cci.android.data.CatalogRateLimiter
+import pl.sroki.cci.android.data.SessionOutcome
+import pl.sroki.cci.android.data.VerificationPrefs
+import pl.sroki.cci.android.data.VerificationScanState
+import pl.sroki.cci.android.service.VerificationScanController
 
 /**
- * Ręczny skan wyrzucał ScanOutcome do kosza. Gdy katalog był nieosiągalny (offline, 403, bramka
- * Cloudflare), wszystkie verify() padały, runFullScan kończył się „normalnie", pasek dochodził do
- * końca i ekran pokazywał „Brak rozjazdów" — nieodróżnialnie od skanu, który naprawdę wszystko
- * sprawdził. Ten sam błąd naprawiono wcześniej w HomeViewModel (663122d), ścieżkę ręczną pominięto.
+ * Przebieg weryfikacji prowadzi usługa w tle, a ViewModel tylko ją uruchamia i czyta stan z
+ * [VerificationScanState]. Wcześniej skan żył w ViewModelu i ginął razem z ekranem, a jego
+ * wynik był wyrzucany — skan przy leżącej sieci kończył się tak samo jak udany.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class CollectionVerificationViewModelTest {
 
-    private lateinit var verifier: CollectionVerifier
     private lateinit var capCacheRepository: CapCacheRepository
+    private lateinit var controller: VerificationScanController
+    private lateinit var prefs: VerificationPrefs
+    private lateinit var scanState: VerificationScanState
 
     @Before
     fun setUp() {
         Dispatchers.setMain(UnconfinedTestDispatcher())
-        verifier = mockk(relaxed = true)
         capCacheRepository = mockk(relaxed = true)
+        controller = mockk(relaxed = true)
+        prefs = mockk(relaxed = true)
+        scanState = VerificationScanState()
         every { capCacheRepository.flaggedCapsFlow() } returns flowOf(emptyList())
+        every { prefs.sessionStartedAt } returns 0L
     }
 
     @After
     fun tearDown() = Dispatchers.resetMain()
 
     private fun viewModel() = CollectionVerificationViewModel(
+        capsRepository = mockk(relaxed = true),
         capCacheRepository = capCacheRepository,
         capPositionRepository = mockk<CapPositionRepository>(relaxed = true),
-        collectionVerifier = verifier
+        scanState = scanState,
+        scanController = controller,
+        prefs = prefs,
+        rateLimiter = CatalogRateLimiter(),
+        collectionVerifier = mockk(relaxed = true)
     )
 
     @Test
-    fun `skan bez ani jednej odpowiedzi katalogu jest zglaszany jako nieudany`() = runTest {
-        coEvery { verifier.runFullScan(any(), any()) } returns ScanOutcome(total = 120, reachedCatalog = 0)
-
+    fun `start uruchamia usluge i od razu oznacza przebieg jako trwajacy`() = runTest {
         val vm = viewModel()
-        vm.runFullScan()
 
-        assertTrue(vm.scan.value.failed)
-        assertFalse(vm.scan.value.running)
+        vm.start(resume = false)
+
+        verify(exactly = 1) { controller.start(false) }
+        assertTrue(vm.scan.value.running)
     }
 
     @Test
-    fun `udany skan nie zglasza awarii`() = runTest {
-        coEvery { verifier.runFullScan(any(), any()) } returns ScanOutcome(total = 120, reachedCatalog = 120)
-
+    fun `start z wznowieniem przekazuje to do uslugi`() = runTest {
         val vm = viewModel()
-        vm.runFullScan()
 
-        assertFalse(vm.scan.value.failed)
-    }
+        vm.start(resume = true)
 
-    /** Pusta kolekcja: nie ma czego skanować, więc zero odpowiedzi katalogu to nie awaria. */
-    @Test
-    fun `pusta kolekcja nie jest awaria`() = runTest {
-        coEvery { verifier.runFullScan(any(), any()) } returns ScanOutcome(total = 0, reachedCatalog = 0)
-
-        val vm = viewModel()
-        vm.runFullScan()
-
-        assertFalse(vm.scan.value.failed)
-    }
-
-    @Test
-    fun `wyjatek ze skanu jest zglaszany jako nieudany skan`() = runTest {
-        coEvery { verifier.runFullScan(any(), any()) } throws RuntimeException("sieć leży")
-
-        val vm = viewModel()
-        vm.runFullScan()
-
-        assertTrue(vm.scan.value.failed)
-        assertFalse(vm.scan.value.running)
-    }
-
-    /** Anulowanie to decyzja użytkownika, nie awaria — mimo że przerwany skan też nie dotyka katalogu. */
-    @Test
-    fun `anulowany skan nie jest zglaszany jako awaria`() = runTest {
-        var vm: CollectionVerificationViewModel? = null
-        // Użytkownik klika „Anuluj" w trakcie skanu; przerwany skan nie dotknie katalogu,
-        // więc outcome wygląda tak samo jak przy leżącej sieci — a awarią nie jest.
-        coEvery { verifier.runFullScan(any(), any()) } coAnswers {
-            vm!!.cancelScan()
-            ScanOutcome(total = 120, reachedCatalog = 0)
-        }
-
-        vm = viewModel()
-        vm.runFullScan()
-
-        assertFalse(vm.scan.value.failed)
+        verify(exactly = 1) { controller.start(true) }
     }
 
     /**
-     * W2: strażnik `if (_scan.value.running) return` stał przed launch, ale flaga podnosiła się
-     * dopiero w środku korutyny — dwa szybkie kliknięcia widziały running == false i odpalały
-     * dwa równoległe skany całej kolekcji.
+     * Dwa szybkie kliknięcia nie mogą odpalić dwóch przebiegów: drugi widzi stan „trwa",
+     * ustawiony synchronicznie przez pierwszy, jeszcze zanim usługa zdąży wstać.
      */
     @Test
-    fun `podwojne klikniecie nie odpala drugiego skanu`() = runTest {
-        // Standardowy dispatcher: korutyna czeka na wznowienie, więc oba wywołania trafiają
-        // w ten sam moment, w którym wcześniej flaga jeszcze nie była podniesiona.
-        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
-        coEvery { verifier.runFullScan(any(), any()) } returns ScanOutcome(total = 120, reachedCatalog = 120)
+    fun `podwojne klikniecie nie uruchamia drugiego przebiegu`() = runTest {
+        val vm = viewModel()
+
+        vm.start(resume = false)
+        vm.start(resume = false)
+
+        verify(exactly = 1) { controller.start(any()) }
+    }
+
+    @Test
+    fun `awaria uruchomienia uslugi oddaje przycisk i zglasza blad`() = runTest {
+        every { controller.start(any()) } throws IllegalStateException("tło niedozwolone")
+        val vm = viewModel()
+
+        vm.start(resume = false)
+
+        assertFalse(vm.scan.value.running)
+        assertTrue(vm.scan.value.aborted)
+    }
+
+    @Test
+    fun `anulowanie jest przekazywane do uslugi`() = runTest {
+        val vm = viewModel()
+
+        vm.cancelScan()
+
+        verify(exactly = 1) { controller.cancel() }
+    }
+
+    @Test
+    fun `niedokonczony przebieg daje informacje do wznowienia`() = runTest {
+        every { prefs.sessionStartedAt } returns 1_000L
+        coEvery { capCacheRepository.countPositionedCaps() } returns 4277
+        coEvery { capCacheRepository.countPendingForSession(1_000L) } returns 2000
 
         val vm = viewModel()
-        vm.runFullScan()
-        vm.runFullScan()
-        testScheduler.advanceUntilIdle()
 
-        coVerify(exactly = 1) { verifier.runFullScan(any(), any()) }
+        assertEquals(ResumeInfo(done = 2277, total = 4277), vm.resume.value)
+    }
+
+    @Test
+    fun `brak niedokonczonej pracy nie proponuje wznowienia`() = runTest {
+        every { prefs.sessionStartedAt } returns 1_000L
+        coEvery { capCacheRepository.countPositionedCaps() } returns 4277
+        coEvery { capCacheRepository.countPendingForSession(1_000L) } returns 0
+
+        val vm = viewModel()
+
+        assertNull(vm.resume.value)
+    }
+
+    @Test
+    fun `bez zapamietanego przebiegu nie ma wznowienia`() = runTest {
+        val vm = viewModel()
+
+        assertNull(vm.resume.value)
+        coVerify(exactly = 0) { capCacheRepository.countPendingForSession(any()) }
+    }
+
+    @Test
+    fun `po anulowaniu przebiegu pojawia sie wznowienie`() = runTest {
+        coEvery { capCacheRepository.countPositionedCaps() } returns 100
+        val vm = viewModel()
+        every { prefs.sessionStartedAt } returns 5_000L
+        coEvery { capCacheRepository.countPendingForSession(5_000L) } returns 60
+
+        scanState.begin(done = 0, total = 100)
+        scanState.finish(SessionOutcome(total = 100, done = 40, failed = 0, cancelled = true))
+
+        assertEquals(ResumeInfo(done = 40, total = 100), vm.resume.value)
     }
 }
