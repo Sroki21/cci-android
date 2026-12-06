@@ -326,6 +326,117 @@ class CapDetailViewModelTest {
         assertEquals(BinderSuggestion("Polska 1", 3, 8), viewModel.binderSuggestion)
     }
 
+    @Test
+    fun `sugestia liczy poprzednikow wg kolejnosci zakladki Zakupione, nie wg id`() = runTest {
+        every { binderRepository.getAll() } returns flowOf(listOf(BinderView(1L, "Polska 1")))
+        every { binderPageRepository.getByBinder(1L) } returns flowOf(
+            listOf(BinderPageView(id = 10L, binderId = 1L, pageNumber = 1))
+        )
+        every { capPositionRepository.getByPage(10L) } returns flowOf(
+            listOf(slot(id = 100L, binderPageId = 10L, position = 3, capId = 55L))
+        )
+        coEvery { capsRepository.getById(1) } returns cap(id = 1, isInCollection = true)
+        coEvery { capPositionRepository.getBinderInfoByCapId(1L) } returns null
+        coEvery { capCacheRepository.getOne(1L) } returns null
+        every { purchasedCapsLocalStore.getIds() } returns setOf(1L, 5L, 6L, 7L, 8L)
+        coEvery { capCacheRepository.getByIds(any()) } returns listOf(
+            otherCached(5, "zzz", producer = "Amber"),       // znany producent -> przed kapslem
+            otherCached(6, "aaa"),                           // brak producenta, tekst „aaa" < „test cap"
+            otherCached(7, "zzz"),                           // tekst „zzz" > „test cap" -> za kapslem
+            otherCached(8, "aaa", country = "Czechy")        // inny kraj -> nie liczy się
+        )
+        val viewModel = viewModel()
+
+        viewModel.getCap(1)
+
+        // Dwóch poprzedników: baza to pozycja 4, z przesunięciem 6. Stara logika (wyższe id)
+        // zliczyłaby pięć kapsli z id > 1 i dała pozycję 7.
+        assertEquals(BinderSuggestion("Polska 1", 1, 6), viewModel.binderSuggestion)
+    }
+
+    @Test
+    fun `producent wybrany recznie wygrywa z lista z katalogu przy porzadku sugestii`() = runTest {
+        every { binderRepository.getAll() } returns flowOf(listOf(BinderView(1L, "Polska 1")))
+        every { binderPageRepository.getByBinder(1L) } returns flowOf(
+            listOf(BinderPageView(id = 10L, binderId = 1L, pageNumber = 1))
+        )
+        every { capPositionRepository.getByPage(10L) } returns flowOf(
+            listOf(slot(id = 100L, binderPageId = 10L, position = 3, capId = 55L))
+        )
+        coEvery { capsRepository.getById(1) } returns cap(id = 1, isInCollection = true)
+        coEvery { capPositionRepository.getBinderInfoByCapId(1L) } returns null
+        coEvery { capCacheRepository.getOne(1L) } returns null
+        every { purchasedCapsLocalStore.getIds() } returns setOf(1L, 5L)
+        // Lista z katalogu jest pusta, ale producent wybrany ręcznie jest znany -> kapsel 5 stoi przed „1".
+        coEvery { capCacheRepository.getByIds(any()) } returns listOf(
+            otherCached(5, "zzz", producer = "Wybrany", producers = "")
+        )
+        val viewModel = viewModel()
+
+        viewModel.getCap(1)
+
+        assertEquals(BinderSuggestion("Polska 1", 1, 5), viewModel.binderSuggestion)
+    }
+
+    @Test
+    fun `kapsel obcego kraju daleko na stronie nie przesuwa sugestii w klaserze z mieszanymi krajami`() = runTest {
+        every { binderRepository.getAll() } returns flowOf(listOf(BinderView(7L, "Europa 7")))
+        every { binderPageRepository.getByBinder(7L) } returns flowOf(
+            listOf(BinderPageView(id = 50L, binderId = 7L, pageNumber = 5))
+        )
+        // Szwecja na pozycjach 1-6 (ostatnio wstawiona = największe id), Estonia sama na 34.
+        val slots = (1..6).map { slot(id = 10L + it, binderPageId = 50L, position = it, capId = 100L + it) } +
+            slot(id = 5L, binderPageId = 50L, position = 34, capId = 200L)
+        every { capPositionRepository.getByPage(50L) } returns flowOf(slots)
+        coEvery { capCacheRepository.getCountry(any()) } answers {
+            if (firstArg<Long>() == 200L) "Estonia" else "Szwecja"
+        }
+        coEvery { capsRepository.getById(1) } returns cap(id = 1, isInCollection = true, countryName = "Szwecja")
+        coEvery { capPositionRepository.getBinderInfoByCapId(1L) } returns null
+        coEvery { capCacheRepository.getOne(1L) } returns null
+        val viewModel = viewModel()
+
+        viewModel.getCap(1)
+
+        assertEquals(BinderSuggestion("Europa 7", 5, 7), viewModel.binderSuggestion)
+    }
+
+    @Test
+    fun `wlasny klucz sugestii pochodzi z cache, wiec zywy opis nie wyprzedza kapsli bez tekstu`() = runTest {
+        every { binderRepository.getAll() } returns flowOf(listOf(BinderView(1L, "Polska 1")))
+        every { binderPageRepository.getByBinder(1L) } returns flowOf(
+            listOf(BinderPageView(id = 10L, binderId = 1L, pageNumber = 1))
+        )
+        every { capPositionRepository.getByPage(10L) } returns flowOf(
+            listOf(slot(id = 100L, binderPageId = 10L, position = 3, capId = 55L))
+        )
+        coEvery { capsRepository.getById(1) } returns cap(id = 1, isInCollection = true) // opis „Test Cap"
+        coEvery { capPositionRepository.getBinderInfoByCapId(1L) } returns null
+        // W cache oba kapsle mają ten sam (pusty) tekst i producenta — o kolejności decyduje id.
+        coEvery { capCacheRepository.getOne(1L) } returns cachedCap(CatalogStatus.UNKNOWN).copy(name = "")
+        every { purchasedCapsLocalStore.getIds() } returns setOf(1L, 5L)
+        coEvery { capCacheRepository.getByIds(any()) } returns listOf(otherCached(5, ""))
+        val viewModel = viewModel()
+
+        viewModel.getCap(1)
+
+        // Kapsel 1 stoi przed 5 (id), więc zero poprzedników: pozycja bazowa 4.
+        assertEquals(BinderSuggestion("Polska 1", 1, 4), viewModel.binderSuggestion)
+    }
+
+    private fun otherCached(
+        id: Long,
+        name: String,
+        country: String = "Polska",
+        producer: String = "",
+        producers: String? = null,
+    ) = CachedCap(
+        capId = id, name = name, country = country, imageUrl = "u", createdAt = null,
+        createdById = null, updatedAt = null, catalogStatus = CatalogStatus.UNKNOWN,
+        selectedProducerId = null, producer = producer, imageUnavailable = false,
+        producers = producers, extrasBaselined = true,
+    )
+
     // --- pomocnicze -----------------------------------------------------------------------
 
     /** Kapsel wstawiony w klaser, z rozjazdem „podmieniona tożsamość" zapisanym w Roomie. */

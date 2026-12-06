@@ -30,6 +30,7 @@ import pl.sroki.cci.android.data.datasource.remote.firestore.ProducerSelection
 import pl.sroki.cci.android.data.model.CapBinderInfo
 import pl.sroki.cci.android.di.ApplicationScope
 import pl.sroki.cci.android.model.BinderSuggestion
+import pl.sroki.cci.android.ui.catalog.purchased.PurchasedSortKey
 import pl.sroki.cci.android.model.Cap
 import pl.sroki.cci.android.model.CapExtended
 import pl.sroki.cci.android.model.Producer
@@ -416,7 +417,7 @@ class CapDetailViewModel @Inject constructor(
             pagesJob?.cancel()
         }
         if (status == CapStatus.PURCHASED) {
-            launchSuggestion(current.cap.country.name, current.cap.id.toLong())
+            launchSuggestion(current.cap.country.name, current.cap)
         } else {
             suggestionJob?.cancel()
             binderSuggestion = null
@@ -491,7 +492,7 @@ class CapDetailViewModel @Inject constructor(
                         cap = cap.copy(country = producer.country)
                     }
                 }
-                if (status == CapStatus.PURCHASED) launchSuggestion(cap.country.name, id.toLong())
+                if (status == CapStatus.PURCHASED) launchSuggestion(cap.country.name, cap)
                 // Rozjazd dotyczy wyłącznie kapsli wstawionych w klaser — poza klaserem baner
                 // nie ma czego naprawić, a w Roomie zostają stare flagi po wcześniejszych
                 // odpięciach. Bez tego warunku baner wracał na kapslu bez klasera, z akcjami,
@@ -524,39 +525,74 @@ class CapDetailViewModel @Inject constructor(
         }
     }
 
-    private fun launchSuggestion(country: String, capId: Long) {
+    private fun launchSuggestion(country: String, cap: CapExtended) {
         suggestionJob?.cancel()
         suggestionJob = viewModelScope.launch {
-            runCatching { binderSuggestion = computeSuggestion(country, capId) }
+            runCatching { binderSuggestion = computeSuggestion(country, cap) }
         }
     }
 
-    private suspend fun computeSuggestion(country: String, capId: Long): BinderSuggestion? {
+    /**
+     * Klucz kapsla w kolejności zakładki Zakupione. Producent: ręcznie wybrany wygrywa z listą
+     * z katalogu — tak samo jak w `PurchasedViewModel.producersFor`.
+     */
+    private fun sortKeyOf(
+        id: Long,
+        text: String,
+        selectedProducer: String?,
+        catalogProducers: String?
+    ) = PurchasedSortKey(
+        producer = selectedProducer?.takeIf { it.isNotBlank() } ?: catalogProducers.orEmpty(),
+        text = text,
+        id = id
+    )
+
+    private suspend fun computeSuggestion(country: String, cap: CapExtended): BinderSuggestion? {
+        val capId = cap.id.toLong()
         val allBinders = binderRepository.getAll().first()
         val base = findBaseSuggestion(country, allBinders) ?: return null
 
-        // Offset: count purchased caps from the same country displayed above this one in
-        // Zakupione. That tab sorts by id descending, so "above" means a HIGHER id.
+        // Offset: ile kapsli z tego samego kraju stoi w zakładce Zakupione PRZED tym kapslem.
+        // Zakładka sortuje kraj → producent → tekst → id (patrz [PurchasedSortKey]), więc
+        // „przed" znaczy: mniejszy klucz, a nie — jak kiedyś — wyższe id.
+        // Własny klucz z tych samych danych co lista (cache), a dopiero w ich braku z katalogu.
+        // Opis i producenci z żywej odpowiedzi różnią się od zapisanych (cache zwykle nie ma
+        // tekstu), więc porównanie „żywy kontra zapisany" stawiało kapsle ze wspólnym producentem
+        // przed samym kapslem i zawyżało przesunięcie.
+        val stored = capCacheRepository.getOne(capId)
+        val ownKey = sortKeyOf(
+            capId,
+            stored?.name ?: cap.description.orEmpty(),
+            stored?.producer,
+            stored?.producers?.takeIf { it.isNotBlank() } ?: cap.toExtras().producers
+        )
         val assignedIds = capPositionRepository.getAllCapIds().toSet()
-        val priorIds = (purchasedCapsLocalStore.getIds() - assignedIds).filter { it > capId }
-        if (priorIds.isNotEmpty()) {
-            val countryForId = mutableMapOf<Long, String?>()
-            priorIds.forEach { id -> countryForId[id] = capCacheRepository.getCountry(id) }
-            val uncached = priorIds.filter { countryForId[it] == null }
-            if (uncached.isNotEmpty()) {
-                coroutineScope {
-                    uncached.map { id ->
-                        async { id to runCatching { repository.getById(id).country.name }.getOrNull() }
-                    }.awaitAll()
-                }.forEach { (id, c) ->
-                    countryForId[id] = c
-                    if (c != null) capCacheRepository.upsert(id, c)
-                }
+        val otherIds = (purchasedCapsLocalStore.getIds() - assignedIds - capId).toList()
+        if (otherIds.isEmpty()) return base
+
+        val cached = capCacheRepository.getByIds(otherIds).associateBy { it.capId }
+        // Brak wiersza w cache albo pusty kraj — pytamy katalog, tak jak dotąd.
+        val uncached = otherIds.filter { cached[it]?.country.isNullOrBlank() }
+        val fetched = if (uncached.isEmpty()) emptyMap() else coroutineScope {
+            uncached.map { id ->
+                async { id to runCatching { repository.getById(id) }.getOrNull() }
+            }.awaitAll()
+        }.mapNotNull { (id, c) -> c?.let { id to it } }.toMap()
+        fetched.forEach { (id, c) -> capCacheRepository.upsert(id, c.country.name) }
+
+        val offset = otherIds.count { id ->
+            val c = cached[id]?.takeIf { it.country.isNotBlank() }
+            val f = fetched[id]
+            val otherCountry = c?.country ?: f?.country?.name
+            if (otherCountry != country) return@count false
+            val key = if (c != null) {
+                sortKeyOf(id, c.name, c.producer, c.producers)
+            } else {
+                sortKeyOf(id, f?.description.orEmpty(), null, f?.toExtras()?.producers)
             }
-            val offset = priorIds.count { countryForId[it] == country }
-            if (offset > 0) return applyOffset(base, offset)
+            key < ownKey
         }
-        return base
+        return if (offset > 0) applyOffset(base, offset) else base
     }
 
     private suspend fun findBaseSuggestion(country: String, allBinders: List<BinderView>): BinderSuggestion? {
@@ -609,7 +645,15 @@ class CapDetailViewModel @Inject constructor(
         val binderBestPage = mutableMapOf<Long, Pair<Int, Int>>() // binderId -> (pageNumber, maxPos)
         for ((page, repPos) in pageLastPos) {
             if (countryForId[repPos.capId] == country) {
-                val maxPos = capPositionRepository.getByPage(page.id).first().maxOf { it.position }
+                // Ostatnia pozycja LICZY SIĘ TYLKO wśród kapsli tego kraju. Na stronie z mieszanymi
+                // krajami pojedynczy kapsel obcego kraju wstawiony daleko (np. na pozycji 34)
+                // przesuwał sugestię na koniec strony, mimo że kapsle tego kraju kończą się
+                // dużo wcześniej.
+                val positions = capPositionRepository.getByPage(page.id).first()
+                val maxPos = positions
+                    .filter { countryForId.getOrPut(it.capId) { capCacheRepository.getCountry(it.capId) } == country }
+                    .maxOfOrNull { it.position }
+                    ?: positions.maxOf { it.position }
                 val existing = binderBestPage[page.binderId]
                 if (existing == null || page.pageNumber > existing.first) {
                     binderBestPage[page.binderId] = page.pageNumber to maxPos
