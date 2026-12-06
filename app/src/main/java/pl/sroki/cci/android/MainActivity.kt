@@ -55,6 +55,9 @@ import pl.sroki.cci.android.ui.statistics.CountryOwnedCapsScreen
 import pl.sroki.cci.android.ui.statistics.StatisticsScreen
 import pl.sroki.cci.android.ui.catalog.picturesearch.PictureSearch
 import pl.sroki.cci.android.ui.catalog.purchased.PurchasedScreen
+import pl.sroki.cci.android.ui.outsidecatalog.CustomCapEditScreen
+import pl.sroki.cci.android.ui.outsidecatalog.NEW_CAP_ID
+import pl.sroki.cci.android.ui.outsidecatalog.OutsideCatalogScreen
 import pl.sroki.cci.android.ui.theme.CCITheme
 
 @AndroidEntryPoint
@@ -264,6 +267,24 @@ fun Navigation(
                 onBack = { navController.popBackStack() },
                 onCapClick = { navController.navigate(Screen.CapDetail.createUrl(it.id)) }
             )
+        }
+        composable(route = Screen.OutsideCatalog.route) {
+            OutsideCatalogScreen(
+                onBack = { navController.popBackStack() },
+                onAdd = { navController.navigate(Screen.OutsideCatalogEdit.createUrl(NEW_CAP_ID)) },
+                onCapClick = { navController.navigate(Screen.OutsideCatalogEdit.createUrl(it.id)) }
+            )
+        }
+        composable(
+            route = Screen.OutsideCatalogEdit.route,
+            arguments = listOf(
+                navArgument("capId") {
+                    type = NavType.LongType
+                    defaultValue = NEW_CAP_ID
+                }
+            )
+        ) {
+            CustomCapEditScreen(onBack = { navController.popBackStack() })
         }
         composable(route = Screen.Binders.route) {
             BindersScreen(

@@ -23,6 +23,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import pl.sroki.cci.android.data.CustomCapRepository
 import pl.sroki.cci.android.data.SessionRepository
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -45,9 +46,11 @@ class HomeViewModelTest {
         every { capCacheRepository.flaggedCountFlow() } returns flowOf(0)
         val capPositionRepository = mockk<CapPositionRepository>(relaxed = true)
         every { capPositionRepository.purchasedOutsideBindersCountFlow() } returns flowOf(0)
+        val customCapRepository = mockk<CustomCapRepository>(relaxed = true)
+        every { customCapRepository.countFlow } returns flowOf(0)
         viewModel = HomeViewModel(
             sessionRepository, authRepository, firestoreRestoreUseCase, capCacheRepository,
-            capPositionRepository
+            capPositionRepository, customCapRepository
         )
     }
 

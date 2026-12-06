@@ -13,6 +13,7 @@ import pl.sroki.cci.android.data.datasource.local.dao.BinderPageDao
 import pl.sroki.cci.android.data.datasource.local.dao.CapCacheDao
 import pl.sroki.cci.android.data.datasource.local.dao.CapPositionDao
 import pl.sroki.cci.android.data.datasource.local.dao.CountryFlagDao
+import pl.sroki.cci.android.data.datasource.local.dao.CustomCapDao
 import javax.inject.Singleton
 
 @Module
@@ -34,7 +35,9 @@ object DatabaseModule {
                 CciDatabase.MIGRATION_8_9,
                 CciDatabase.MIGRATION_9_10,
                 CciDatabase.MIGRATION_10_11,
-                CciDatabase.MIGRATION_11_12
+                CciDatabase.MIGRATION_11_12,
+                CciDatabase.MIGRATION_12_13,
+                CciDatabase.MIGRATION_13_14
             )
             // Bez fallbackToDestructiveMigration: jedna zapomniana migracja przy podbiciu wersji
             // kasowała CAŁĄ bazę użytkownika po cichu. Zalogowanemu odbudowałby ją restoreIfEmpty,
@@ -56,4 +59,7 @@ object DatabaseModule {
 
     @Provides
     fun provideCountryFlagDao(db: CciDatabase): CountryFlagDao = db.countryFlagDao()
+
+    @Provides
+    fun provideCustomCapDao(db: CciDatabase): CustomCapDao = db.customCapDao()
 }

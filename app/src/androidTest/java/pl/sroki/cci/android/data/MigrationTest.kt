@@ -7,6 +7,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
@@ -286,6 +287,46 @@ class MigrationTest {
             db.query("SELECT image_unavailable FROM cap_cache WHERE cap_id = 11").use { cursor ->
                 assert(cursor.moveToFirst())
                 assertEquals(0, cursor.getInt(cursor.getColumnIndexOrThrow("image_unavailable")))
+            }
+        }
+    }
+
+    @Test
+    fun migrate12To13_createsCustomCapTableAndKeepsCapCache() {
+        helper.createDatabase(TEST_DB, 12).use { db ->
+            db.execSQL(
+                "INSERT INTO cap_cache (cap_id, country, image_url, name, catalog_status, producer, " +
+                    "image_unavailable, extras_baselined) VALUES (5, 'Poland', 'u', 'n', 'unknown', '', 0, 0)"
+            )
+        }
+
+        helper.runMigrationsAndValidate(TEST_DB, 13, true, CciDatabase.MIGRATION_12_13).use { db ->
+            db.query("SELECT country FROM cap_cache WHERE cap_id = 5").use { cursor ->
+                assert(cursor.moveToFirst())
+                assertEquals("Poland", cursor.getString(0))
+            }
+            db.execSQL("INSERT INTO custom_cap (photo_file, created_at) VALUES ('a.jpg', 1)")
+            db.query("SELECT id, name, country, year, producer FROM custom_cap").use { cursor ->
+                assert(cursor.moveToFirst())
+                assertEquals(1, cursor.getInt(0))
+                for (column in 1..4) assertTrue(cursor.isNull(column))
+            }
+        }
+    }
+
+    @Test
+    fun migrate13To14_createsCustomCapPhotoTableWithCascade() {
+        helper.createDatabase(TEST_DB, 13).use { db ->
+            db.execSQL("INSERT INTO custom_cap (id, photo_file, created_at) VALUES (1, 'a.jpg', 1)")
+        }
+
+        helper.runMigrationsAndValidate(TEST_DB, 14, true, CciDatabase.MIGRATION_13_14).use { db ->
+            db.execSQL("PRAGMA foreign_keys = ON")
+            db.execSQL("INSERT INTO custom_cap_photo (cap_id, photo_file, kind, created_at) VALUES (1, 'b.jpg', 'FRONT_LABEL', 1)")
+            db.execSQL("DELETE FROM custom_cap WHERE id = 1")
+            db.query("SELECT COUNT(*) FROM custom_cap_photo").use { cursor ->
+                assert(cursor.moveToFirst())
+                assertEquals(0, cursor.getInt(0))
             }
         }
     }

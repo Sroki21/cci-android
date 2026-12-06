@@ -17,6 +17,7 @@ import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.LibraryBooks
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.ShoppingCart
 import androidx.compose.material3.AlertDialog
@@ -64,6 +65,7 @@ fun HomeScreen(
     val uiState by vm.uiState.collectAsStateWithLifecycle()
     val flaggedCount by vm.flaggedCount.collectAsStateWithLifecycle()
     val purchasedCount by vm.purchasedCount.collectAsStateWithLifecycle()
+    val outsideCatalogCount by vm.outsideCatalogCount.collectAsStateWithLifecycle()
 
     var query by remember { mutableStateOf("") }
     var logoutDialogOpen by remember { mutableStateOf(false) }
@@ -172,6 +174,12 @@ fun HomeScreen(
                     icon = Icons.Filled.ShoppingCart
                 ) {
                     onClick(Screen.Purchased)
+                }
+                NavigationItem(
+                    text = if (outsideCatalogCount > 0) "Poza katalogiem ($outsideCatalogCount)" else "Poza katalogiem",
+                    icon = Icons.Filled.PhotoLibrary
+                ) {
+                    onClick(Screen.OutsideCatalog)
                 }
                 NavigationItem(text = "Statystyki", icon = Icons.Filled.BarChart) {
                     onClick(Screen.Statistics)

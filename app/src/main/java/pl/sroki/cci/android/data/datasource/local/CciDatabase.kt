@@ -9,15 +9,18 @@ import pl.sroki.cci.android.data.datasource.local.dao.BinderPageDao
 import pl.sroki.cci.android.data.datasource.local.dao.CapCacheDao
 import pl.sroki.cci.android.data.datasource.local.dao.CapPositionDao
 import pl.sroki.cci.android.data.datasource.local.dao.CountryFlagDao
+import pl.sroki.cci.android.data.datasource.local.dao.CustomCapDao
 import pl.sroki.cci.android.data.datasource.local.entity.Binder
 import pl.sroki.cci.android.data.datasource.local.entity.BinderPage
 import pl.sroki.cci.android.data.datasource.local.entity.CapCache
 import pl.sroki.cci.android.data.datasource.local.entity.CapPosition
 import pl.sroki.cci.android.data.datasource.local.entity.CountryFlag
+import pl.sroki.cci.android.data.datasource.local.entity.CustomCapEntity
+import pl.sroki.cci.android.data.datasource.local.entity.CustomCapPhotoEntity
 
 @Database(
-    entities = [Binder::class, BinderPage::class, CapPosition::class, CapCache::class, CountryFlag::class],
-    version = 12,
+    entities = [Binder::class, BinderPage::class, CapPosition::class, CapCache::class, CountryFlag::class, CustomCapEntity::class, CustomCapPhotoEntity::class],
+    version = 14,
     exportSchema = true
 )
 abstract class CciDatabase : RoomDatabase() {
@@ -26,6 +29,7 @@ abstract class CciDatabase : RoomDatabase() {
     abstract fun capPositionDao(): CapPositionDao
     abstract fun capCacheDao(): CapCacheDao
     abstract fun countryFlagDao(): CountryFlagDao
+    abstract fun customCapDao(): CustomCapDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -161,6 +165,39 @@ abstract class CciDatabase : RoomDatabase() {
                 db.execSQL("ALTER TABLE `cap_cache` ADD COLUMN `fresh_year` INTEGER")
                 db.execSQL("ALTER TABLE `cap_cache` ADD COLUMN `fresh_producers` TEXT")
                 db.execSQL("ALTER TABLE `cap_cache` ADD COLUMN `fresh_info` TEXT")
+            }
+        }
+        val MIGRATION_12_13 = object : Migration(12, 13) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Kapsle spoza katalogu crowncaps (zakładka „Poza katalogiem"). Osobna tabela:
+                // nie mają id z serwera, więc nie mogą trafić do cap_cache ani do weryfikacji.
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS `custom_cap` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `photo_file` TEXT NOT NULL,
+                        `name` TEXT,
+                        `country` TEXT,
+                        `year` INTEGER,
+                        `producer` TEXT,
+                        `created_at` INTEGER NOT NULL
+                    )
+                """.trimIndent())
+            }
+        }
+        val MIGRATION_13_14 = object : Migration(13, 14) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Dodatkowe zdjęcia kapsli spoza katalogu (etykieta z przodu/z tyłu itp.).
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS `custom_cap_photo` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `cap_id` INTEGER NOT NULL,
+                        `photo_file` TEXT NOT NULL,
+                        `kind` TEXT NOT NULL,
+                        `created_at` INTEGER NOT NULL,
+                        FOREIGN KEY(`cap_id`) REFERENCES `custom_cap`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                """.trimIndent())
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_custom_cap_photo_cap_id` ON `custom_cap_photo` (`cap_id`)")
             }
         }
     }

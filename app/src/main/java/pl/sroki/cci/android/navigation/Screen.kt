@@ -37,4 +37,8 @@ sealed class Screen(val route: String) {
     object Statistics : Screen("statistics")
     object LocationsMap : Screen("locations-map")
     object CollectionVerification : Screen("collection-verification")
+    object OutsideCatalog : Screen("outside-catalog")
+    object OutsideCatalogEdit : Screen("outside-catalog/edit?capId={capId}") {
+        fun createUrl(id: Long) = "outside-catalog/edit?capId=$id"
+    }
 }

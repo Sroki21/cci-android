@@ -18,6 +18,7 @@ import kotlinx.coroutines.launch
 import pl.sroki.cci.android.data.AuthRepository
 import pl.sroki.cci.android.data.CapCacheRepository
 import pl.sroki.cci.android.data.CapPositionRepository
+import pl.sroki.cci.android.data.CustomCapRepository
 import pl.sroki.cci.android.data.FirestoreRestoreUseCase
 import pl.sroki.cci.android.data.RestoreResult
 import pl.sroki.cci.android.data.SessionRepository
@@ -38,7 +39,8 @@ class HomeViewModel @Inject constructor(
     private val authRepository: AuthRepository,
     private val firestoreRestoreUseCase: FirestoreRestoreUseCase,
     capCacheRepository: CapCacheRepository,
-    capPositionRepository: CapPositionRepository
+    capPositionRepository: CapPositionRepository,
+    customCapRepository: CustomCapRepository
 ) : ViewModel() {
 
     val uiState: StateFlow<HomeUiState> = combine(
@@ -58,6 +60,10 @@ class HomeViewModel @Inject constructor(
 
     // Licznik przy „Zakupione" — ukrywany w UI, gdy 0.
     val purchasedCount: StateFlow<Int> = capPositionRepository.purchasedOutsideBindersCountFlow()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+
+    // Licznik przy „Poza katalogiem" — osobny, nie wlicza się do „Zakupione".
+    val outsideCatalogCount: StateFlow<Int> = customCapRepository.countFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
 
     var isSyncDialogOpen by mutableStateOf(false)
