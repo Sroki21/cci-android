@@ -659,22 +659,26 @@ class CapDetailViewModel @Inject constructor(
             return buildSuggestion(target.name, bestPage.pageNumber, positions.maxOf { it.position })
         }
 
-        // Slow path: binders not matched by name (e.g. "Europa 2" with mixed-country caps).
-        // Load one representative cap per page in parallel, then fetch all uncached countries in parallel.
+        // Slow path: klasery bez kraju w nazwie (np. "Azja 1" z kapslami wielu krajów).
+        // Kraj ustalamy dla WSZYSTKICH kapsli strony z cache (Room, bez API). Wcześniej liczył się
+        // tylko ostatnio wstawiony kapsel strony, więc strona z mieszanymi krajami, której ostatni
+        // kapsel był obcy, była pomijana — i dla kraju stojącego na takiej stronie sugestia
+        // w ogóle nie powstawała.
         val allPages = coroutineScope {
             allBinders.map { b -> async { binderPageRepository.getByBinder(b.id).first() } }.awaitAll()
         }.flatten()
-        val pageLastPos = coroutineScope {
-            allPages.map { page ->
-                async { page to capPositionRepository.getByPage(page.id).first().maxByOrNull { it.id } }
-            }.awaitAll()
-        }.mapNotNull { (page, pos) -> if (pos != null) page to pos else null }
+        val pagePositions = coroutineScope {
+            allPages.map { page -> async { page to capPositionRepository.getByPage(page.id).first() } }.awaitAll()
+        }.filter { (_, pos) -> pos.isNotEmpty() }
 
-        // Batch-fetch all uncached countries: Room first, API for unknowns.
-        val repIds = pageLastPos.map { (_, pos) -> pos.capId }.toSet()
         val countryForId = mutableMapOf<Long, String?>()
-        repIds.forEach { id -> countryForId[id] = capCacheRepository.getCountry(id) }
-        val uncachedRepIds = repIds.filter { countryForId[it] == null }
+        pagePositions.flatMap { (_, pos) -> pos.map { it.capId } }.toSet()
+            .forEach { id -> countryForId[id] = capCacheRepository.getCountry(id) }
+        // API tylko dla kapsla-reprezentanta strony, której żaden kapsel nie ma kraju w cache.
+        val uncachedRepIds = pagePositions
+            .filter { (_, pos) -> pos.none { countryForId[it.capId] != null } }
+            .map { (_, pos) -> pos.maxBy { it.id }.capId }
+            .toSet()
         if (uncachedRepIds.isNotEmpty()) {
             coroutineScope {
                 uncachedRepIds.map { id ->
@@ -687,21 +691,16 @@ class CapDetailViewModel @Inject constructor(
         }
 
         val binderBestPage = mutableMapOf<Long, Pair<Int, Int>>() // binderId -> (pageNumber, maxPos)
-        for ((page, repPos) in pageLastPos) {
-            if (countryForId[repPos.capId] == country) {
-                // Ostatnia pozycja LICZY SIĘ TYLKO wśród kapsli tego kraju. Na stronie z mieszanymi
-                // krajami pojedynczy kapsel obcego kraju wstawiony daleko (np. na pozycji 34)
-                // przesuwał sugestię na koniec strony, mimo że kapsle tego kraju kończą się
-                // dużo wcześniej.
-                val positions = capPositionRepository.getByPage(page.id).first()
-                val maxPos = positions
-                    .filter { countryForId.getOrPut(it.capId) { capCacheRepository.getCountry(it.capId) } == country }
-                    .maxOfOrNull { it.position }
-                    ?: positions.maxOf { it.position }
-                val existing = binderBestPage[page.binderId]
-                if (existing == null || page.pageNumber > existing.first) {
-                    binderBestPage[page.binderId] = page.pageNumber to maxPos
-                }
+        for ((page, positions) in pagePositions) {
+            // Ostatnia pozycja LICZY SIĘ TYLKO wśród kapsli tego kraju (obcy kapsel wstawiony
+            // daleko, np. na pozycji 34, nie przesuwa sugestii na koniec strony).
+            val maxPos = positions
+                .filter { countryForId[it.capId] == country }
+                .maxOfOrNull { it.position }
+                ?: continue
+            val existing = binderBestPage[page.binderId]
+            if (existing == null || page.pageNumber > existing.first) {
+                binderBestPage[page.binderId] = page.pageNumber to maxPos
             }
         }
         if (binderBestPage.isEmpty()) return null

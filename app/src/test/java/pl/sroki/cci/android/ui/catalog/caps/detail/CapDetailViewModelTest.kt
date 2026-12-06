@@ -402,6 +402,33 @@ class CapDetailViewModelTest {
     }
 
     @Test
+    fun `strona z mieszanymi krajami, ktorej ostatni kapsel jest obcy, nadal daje sugestie`() = runTest {
+        every { binderRepository.getAll() } returns flowOf(listOf(BinderView(3L, "Azja 1")))
+        every { binderPageRepository.getByBinder(3L) } returns flowOf(
+            listOf(BinderPageView(id = 40L, binderId = 3L, pageNumber = 4))
+        )
+        // Filipiny na 15 i 27, ale ostatnio wstawiony (największe id) jest Azerbejdżan na 34.
+        every { capPositionRepository.getByPage(40L) } returns flowOf(
+            listOf(
+                slot(id = 1L, binderPageId = 40L, position = 15, capId = 501L),
+                slot(id = 2L, binderPageId = 40L, position = 27, capId = 502L),
+                slot(id = 3L, binderPageId = 40L, position = 34, capId = 503L)
+            )
+        )
+        coEvery { capCacheRepository.getCountry(any()) } answers {
+            if (firstArg<Long>() == 503L) "Azerbejdżan" else "Filipiny"
+        }
+        coEvery { capsRepository.getById(1) } returns cap(id = 1, isInCollection = true, countryName = "Filipiny")
+        coEvery { capPositionRepository.getBinderInfoByCapId(1L) } returns null
+        coEvery { capCacheRepository.getOne(1L) } returns null
+        val viewModel = viewModel()
+
+        viewModel.getCap(1)
+
+        assertEquals(BinderSuggestion("Azja 1", 4, 28), viewModel.binderSuggestion)
+    }
+
+    @Test
     fun `obcy kapsel na dalszej stronie klasera z nazwa kraju nie przesuwa sugestii`() = runTest {
         every { binderRepository.getAll() } returns flowOf(listOf(BinderView(1L, "Australia 1")))
         every { binderPageRepository.getByBinder(1L) } returns flowOf(
