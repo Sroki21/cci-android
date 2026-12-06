@@ -65,7 +65,7 @@ fun PurchasedScreen(
                     ErrorWithRetry(message = state.message, onRetry = viewModel::load)
                 is PurchasedUiState.Success ->
                     if (state.caps.isEmpty()) EmptyPurchased()
-                    else PurchasedGrid(state.caps, state.unavailable, viewModel::load, onCapClick)
+                    else PurchasedGrid(state.caps, state.producers, state.unavailable, viewModel::load, onCapClick)
             }
         }
     }
@@ -90,16 +90,12 @@ private fun EmptyPurchased() {
 @Composable
 private fun PurchasedGrid(
     caps: List<Cap>,
+    producers: Map<Long, String>,
     unavailable: Int,
     onRetry: () -> Unit,
     onCapClick: (Cap) -> Unit
 ) {
-    val grouped = remember(caps) {
-        caps.groupBy { it.country }
-            .entries
-            .sortedBy { it.key }
-            .map { (country, kapsle) -> country to kapsle.sortedByDescending { it.id } }
-    }
+    val grouped = remember(caps, producers) { groupPurchased(caps, producers) }
     LazyVerticalGrid(
         columns = GridCells.Fixed(2),
         verticalArrangement = Arrangement.spacedBy(8.dp),

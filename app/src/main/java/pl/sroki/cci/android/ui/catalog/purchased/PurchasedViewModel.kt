@@ -18,6 +18,8 @@ import pl.sroki.cci.android.data.PurchasedCapsLocalStore
 import pl.sroki.cci.android.model.Cap
 import pl.sroki.cci.android.model.binder.CachedCap
 import pl.sroki.cci.android.model.toCap
+import pl.sroki.cci.android.model.toExtras
+import pl.sroki.cci.android.data.model.CapExtras
 import javax.inject.Inject
 
 sealed interface PurchasedUiState {
@@ -26,7 +28,9 @@ sealed interface PurchasedUiState {
     data class Success(
         val caps: List<Cap>,
         val total: Int = caps.size,
-        val unavailable: Int = 0
+        val unavailable: Int = 0,
+        /** id kapsla → producent, do sortowania; brak wpisu = nieznany. */
+        val producers: Map<Long, String> = emptyMap()
     ) : PurchasedUiState
     data class Error(val message: String) : PurchasedUiState
 }
@@ -44,6 +48,10 @@ class PurchasedViewModel @Inject constructor(
     val uiState: StateFlow<PurchasedUiState> = _uiState.asStateFlow()
 
     private var loadJob: Job? = null
+
+    // Producenci pobrani z sieci w tej sesji — mają pierwszeństwo przed cache, tak samo jak
+    // pobrane kapsle. Przeżywają kolejne load(), żeby odświeżenie nie gubiło już znanych.
+    private val fetchedProducers = HashMap<Long, String>()
 
     init {
         load()
@@ -70,16 +78,19 @@ class PurchasedViewModel @Inject constructor(
                 val fetched = LinkedHashMap<Long, Cap>()
                 publish(purchasedIds, cached, fetched, showLoading = cached.isEmpty())
 
+                // Kapsel bez zapisanych producentów też trzeba dociągnąć (jednorazowo), bo po nich
+                // sortujemy; po zapisie extrasBaselined = true i kolejne wejścia nie pytają sieci.
                 val toFetch = purchasedIds.filterTo(HashSet()) { id ->
                     val c = cached[id]
-                    c == null || (c.imageUrl.isBlank() && !c.imageUnavailable)
+                    c == null || (c.imageUrl.isBlank() && !c.imageUnavailable) || !c.extrasBaselined
                 }
                 repeat(1 + RETRY_ROUNDS) {
                     val missing = toFetch - fetched.keys
                     if (missing.isEmpty()) return@repeat
-                    fetchSequentially(missing) { cap ->
+                    fetchSequentially(missing) { cap, extras ->
                         fetched[cap.id] = cap
-                        persist(cap)
+                        fetchedProducers[cap.id] = extras.producers
+                        persist(cap, extras, alreadyBaselined = cached[cap.id]?.extrasBaselined == true)
                         cached = capCacheRepository.getByIds(purchasedIds.toList()).associateBy { it.capId }
                         publish(purchasedIds, cached, fetched, showLoading = false)
                     }
@@ -92,11 +103,14 @@ class PurchasedViewModel @Inject constructor(
         }
     }
 
-    private suspend fun persist(cap: Cap) {
+    private suspend fun persist(cap: Cap, extras: CapExtras, alreadyBaselined: Boolean) {
         runCatching {
             if (cap.imageUrl.isBlank()) capCacheRepository.markImageUnavailable(cap.id)
             else capCacheRepository.upsertFull(cap.id, cap.country, cap.imageUrl)
         }
+        // Tylko pierwszy zapis (baseline). Nadpisanie już zapisanych wartości zagłuszyłoby
+        // rozjazd, który weryfikacja miałaby jeszcze pokazać użytkownikowi.
+        if (!alreadyBaselined) runCatching { capCacheRepository.setExtras(cap.id, extras) }
     }
 
     private fun publish(
@@ -113,10 +127,21 @@ class PurchasedViewModel @Inject constructor(
             else -> PurchasedUiState.Success(
                 caps = caps,
                 total = ids.size,
-                unavailable = ids.size - caps.size
+                unavailable = ids.size - caps.size,
+                producers = producersFor(caps, cached)
             )
         }
     }
+
+    /** Wybrany ręcznie producent (kapsle „Multiple countries") wygrywa z listą z katalogu. */
+    private fun producersFor(caps: List<Cap>, cached: Map<Long, CachedCap>): Map<Long, String> =
+        caps.mapNotNull { cap ->
+            val c = cached[cap.id]
+            val producer = c?.producer?.takeIf { it.isNotBlank() }
+                ?: fetchedProducers[cap.id]?.takeIf { it.isNotBlank() }
+                ?: c?.producers?.takeIf { it.isNotBlank() }
+            producer?.let { cap.id to it }
+        }.toMap()
 
     private fun CachedCap.toFallbackCap() = Cap(
         id = capId,
@@ -135,15 +160,15 @@ class PurchasedViewModel @Inject constructor(
      * Równoległa wersja (15 naraz) zjadała limit i większość żądań kończyła się 429.
      * Każdy pobrany kapsel trafia od razu do [onFetched], więc lista uzupełnia się na bieżąco.
      */
-    private suspend fun fetchSequentially(ids: Set<Long>, onFetched: suspend (Cap) -> Unit) {
+    private suspend fun fetchSequentially(ids: Set<Long>, onFetched: suspend (Cap, CapExtras) -> Unit) {
         for (id in ids) {
             rateLimiter.acquire()
-            val cap = withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
-                runCatching { capsRepository.getById(id).toCap() }
+            val fetched = withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
+                runCatching { capsRepository.getById(id).let { it.toCap() to it.toExtras() } }
                     .onFailure { if (it is CancellationException) throw it }
                     .getOrNull()
             }
-            if (cap != null) onFetched(cap)
+            if (fetched != null) onFetched(fetched.first, fetched.second)
         }
     }
 

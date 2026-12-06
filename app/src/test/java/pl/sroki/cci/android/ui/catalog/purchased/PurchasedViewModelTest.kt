@@ -48,7 +48,7 @@ class PurchasedViewModelTest {
         capId = id, name = "kapsel $id", country = "Australia", imageUrl = "http://x/$id.jpg",
         createdAt = null, createdById = null, updatedAt = null,
         catalogStatus = CatalogStatus.UNKNOWN, selectedProducerId = null, producer = "",
-        imageUnavailable = false
+        imageUnavailable = false, extrasBaselined = true
     )
 
     @Test
@@ -93,5 +93,36 @@ class PurchasedViewModelTest {
         state as PurchasedUiState.Success
         assertEquals(2, state.caps.size)
         coVerify(exactly = 0) { capsRepository.getById(any()) }
+    }
+
+    @Test
+    fun `kapsel bez zapisanych producentow jest dociagany raz i zapisuje baseline`() = runTest {
+        every { store.getIds() } returns setOf(1L)
+        coEvery { capCacheRepository.getByIds(any()) } returns listOf(cached(1).copy(extrasBaselined = false))
+        coEvery { capsRepository.getById(1) } throws IOException("brak sieci")
+
+        val state = PurchasedViewModel(capsRepository, capPositionRepository, capCacheRepository, rateLimiter, store)
+            .uiState.value
+
+        // Sieć padła, więc lista zostaje z cache, a producent jest po prostu nieznany.
+        state as PurchasedUiState.Success
+        assertEquals(1, state.caps.size)
+        assertTrue(state.producers.isEmpty())
+        coVerify(exactly = 2) { capsRepository.getById(1) } // pierwsza próba + jedna powtórka
+    }
+
+    @Test
+    fun `producent z cache trafia do mapy, a wybor reczny wygrywa z lista`() = runTest {
+        every { store.getIds() } returns setOf(1L, 2L)
+        coEvery { capCacheRepository.getByIds(any()) } returns listOf(
+            cached(1).copy(producers = "Browar A, Browar B"),
+            cached(2).copy(producers = "Browar A", producer = "Wybrany")
+        )
+
+        val state = PurchasedViewModel(capsRepository, capPositionRepository, capCacheRepository, rateLimiter, store)
+            .uiState.value
+
+        state as PurchasedUiState.Success
+        assertEquals(mapOf(1L to "Browar A, Browar B", 2L to "Wybrany"), state.producers)
     }
 }
