@@ -70,6 +70,7 @@ fun CapDetailView(
     selectedPosition: Int? = null,
     isSaving: Boolean = false,
     binderSuggestion: BinderSuggestion? = null,
+    onSuggestionClick: () -> Unit = {},
     onBinderSelected: (Long) -> Unit = {},
     onPageSelected: (Long) -> Unit = {},
     onPositionSelected: (Int) -> Unit = {},
@@ -127,7 +128,9 @@ fun CapDetailView(
                             text = "${binderSuggestion.binderName} / S.${binderSuggestion.pageNumber} / P.${binderSuggestion.nextPosition}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.primary,
-                            textAlign = TextAlign.End
+                            textDecoration = TextDecoration.Underline,
+                            textAlign = TextAlign.End,
+                            modifier = Modifier.clickable(enabled = !isSaving, onClick = onSuggestionClick)
                         )
                     }
                 }

@@ -151,6 +151,38 @@ class CapDetailViewModel @Inject constructor(
         saveAssignment()
     }
 
+    /**
+     * Klik w sugestię: wstawia klaser, stronę i pozycję z sugestii i od razu zapisuje przypisanie.
+     * Klasera ani strony nie zakładamy za użytkownika — gdy sugestia wskazuje coś, czego jeszcze
+     * nie ma (np. nowy klaser po zapełnieniu poprzedniego), pokazujemy komunikat zamiast zgadywać.
+     */
+    fun applySuggestion() {
+        val suggestion = binderSuggestion ?: return
+        if (isSaving) return
+        viewModelScope.launch {
+            val binder = binderRepository.getAll().first().firstOrNull { it.name == suggestion.binderName }
+            if (binder == null) {
+                assignmentError = "Klaser „${suggestion.binderName}” jeszcze nie istnieje — załóż go najpierw"
+                return@launch
+            }
+            val pages = binderPageRepository.getByBinder(binder.id).first()
+            val page = pages.firstOrNull { it.pageNumber == suggestion.pageNumber }
+            selectedBinderId = binder.id
+            binderPages = pages
+            pagesJob?.cancel()
+            pagesJob = launch { binderPageRepository.getByBinder(binder.id).collect { binderPages = it } }
+            if (page == null) {
+                selectedPageId = null
+                selectedPosition = null
+                assignmentError = "Strona ${suggestion.pageNumber} w klaserze „${binder.name}” jeszcze nie istnieje — dodaj ją najpierw"
+                return@launch
+            }
+            selectedPageId = page.id
+            selectedPosition = suggestion.nextPosition
+            saveAssignment()
+        }
+    }
+
     fun dismissError() { assignmentError = null }
 
     /**
@@ -605,7 +637,19 @@ class CapDetailViewModel @Inject constructor(
             }
             val pages = binderPageRepository.getByBinder(target.id).first()
             val pagePositions = coroutineScope {
-                pages.map { page -> async { page to capPositionRepository.getByPage(page.id).first() } }.awaitAll()
+                pages.map { page ->
+                    async {
+                        // Kapsel o ZNANYM innym kraju (z cache) nie liczy się do końca kapsli tego
+                        // kraju — inaczej obcy kapsel na dalszej stronie klasera „Australia 1"
+                        // przesuwał sugestię za siebie. Kraj nieznany zakładamy za zgodny z nazwą
+                        // klasera (bez zapytań do API).
+                        val own = capPositionRepository.getByPage(page.id).first().filter {
+                            val c = capCacheRepository.getCountry(it.capId)
+                            c.isNullOrBlank() || c.equals(country, ignoreCase = true)
+                        }
+                        page to own
+                    }
+                }.awaitAll()
             }.filter { (_, pos) -> pos.isNotEmpty() }
             // Klaser o najwyższym numerze bywa świeżo założony i jeszcze pusty — zakłada się go
             // właśnie wtedy, gdy poprzedni się zapełnił. Wcześniej sugestia w takiej chwili

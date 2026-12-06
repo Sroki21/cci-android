@@ -425,6 +425,7 @@ fun CapDetailScreen(
                         selectedPosition = viewModel.selectedPosition,
                         isSaving = viewModel.isSaving,
                         binderSuggestion = viewModel.binderSuggestion,
+                        onSuggestionClick = viewModel::applySuggestion,
                         onBinderSelected = viewModel::onBinderSelected,
                         onPageSelected = viewModel::onPageSelected,
                         onPositionSelected = viewModel::onPositionSelected,

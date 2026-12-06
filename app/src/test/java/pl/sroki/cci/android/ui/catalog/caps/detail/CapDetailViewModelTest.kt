@@ -402,6 +402,34 @@ class CapDetailViewModelTest {
     }
 
     @Test
+    fun `obcy kapsel na dalszej stronie klasera z nazwa kraju nie przesuwa sugestii`() = runTest {
+        every { binderRepository.getAll() } returns flowOf(listOf(BinderView(1L, "Australia 1")))
+        every { binderPageRepository.getByBinder(1L) } returns flowOf(
+            listOf(
+                BinderPageView(id = 10L, binderId = 1L, pageNumber = 2),
+                BinderPageView(id = 11L, binderId = 1L, pageNumber = 3)
+            )
+        )
+        every { capPositionRepository.getByPage(10L) } returns flowOf(
+            listOf(slot(id = 100L, binderPageId = 10L, position = 27, capId = 55L))
+        )
+        every { capPositionRepository.getByPage(11L) } returns flowOf(
+            listOf(slot(id = 101L, binderPageId = 11L, position = 9, capId = 66L))
+        )
+        coEvery { capCacheRepository.getCountry(any()) } answers {
+            if (firstArg<Long>() == 66L) "Austria" else "Australia"
+        }
+        coEvery { capsRepository.getById(1) } returns cap(id = 1, isInCollection = true, countryName = "Australia")
+        coEvery { capPositionRepository.getBinderInfoByCapId(1L) } returns null
+        coEvery { capCacheRepository.getOne(1L) } returns null
+        val viewModel = viewModel()
+
+        viewModel.getCap(1)
+
+        assertEquals(BinderSuggestion("Australia 1", 2, 28), viewModel.binderSuggestion)
+    }
+
+    @Test
     fun `wlasny klucz sugestii pochodzi z cache, wiec zywy opis nie wyprzedza kapsli bez tekstu`() = runTest {
         every { binderRepository.getAll() } returns flowOf(listOf(BinderView(1L, "Polska 1")))
         every { binderPageRepository.getByBinder(1L) } returns flowOf(
